@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Backtest & pelatihan model — bot sinyal 5 menit v5
+Backtest & pelatihan model — bot sinyal 5 menit v7
 ==================================================
 
 Langkah:
@@ -140,8 +140,15 @@ def build_samples(coin, d, btc, perp):
         # Saat sinyal: candle selesai s/d (ws-120 dtk); harga sekarang ≈ close candle ws-60
         f, vol = feats_at(0)
         feats_seen.update(f)
-        ptb = o[i]
-        up = 1 if c[i + 4] >= ptb else 0
+        if bot.TWAP_SEC > 0:
+            # Hasil market = rata-rata harga Chainlink 60 dtk: perkirakan dengan
+            # rata-rata menit sebelum jendela (batas) dan menit terakhir (akhir).
+            ptb = (o[i - 1] + c[i - 1]) / 2
+            final = (o[i + 4] + c[i + 4]) / 2
+        else:
+            ptb, final = o[i], c[i + 4]
+        up = 1 if final >= ptb else 0
+        f["_shock"] = bot.shock_ratio(list(c[i - BACK:i]))
         rows.append((ws, f, vol, up))
         for m in (1, 2, 3, 4):
             fm, vm = feats_at(m)
@@ -155,7 +162,7 @@ def build_samples(coin, d, btc, perp):
                     side_up = p_up < 0.5
                     later = []
                     for m2 in range(m + 1, 5):
-                        x = bot.norm_cdf(math.log(c[i + m2 - 1] / ptb) / (vm * math.sqrt((300 - 60 * m2) / 60)))
+                        x = bot.prob_up_from_distance(c[i + m2 - 1], ptb, vm, 300 - 60 * m2)
                         later.append(x if side_up else 1 - x)
                     won = bool(up) == side_up
                     unders.append((ws, pu, side_up, c[i + m - 1], ptb, vm, 300 - 60 * m, later, won))
@@ -293,6 +300,15 @@ def main():
         n1, w1 = score(v1p, yte, 0.56)
         status = "AKTIF" if enabled else "NONAKTIF (tidak terbukti unggul)"
         print(f"  → ambang dipilih {th*100:.0f}% · {status}")
+        # filter lonjakan & jam funding (data uji, ambang terpilih)
+        def acc_where(cond):
+            ps = [(p_, y_) for p_, y_, r in zip(pte, yte, te) if cond(r)]
+            return score([a for a, _ in ps], [b for _, b in ps], th)
+        ns, ws_ = acc_where(lambda r: r[1].get("_shock", 0) > (bot.SHOCK_RATIO or 99))
+        nn, wn = acc_where(lambda r: r[1].get("_shock", 0) <= (bot.SHOCK_RATIO or 99) and not bot.near_funding(r[0]))
+        nf, wf = acc_where(lambda r: bot.near_funding(r[0]))
+        print(f"  → filter (uji): normal {pct(wn, nn)} (n={nn}) · bergejolak {pct(ws_, ns)} (n={ns})"
+              f" · jam funding {pct(wf, nf)} (n={nf})")
         print(f"  → data uji: akurasi {pct(wt, nt)} dari {nt} sinyal ({pct(nt, len(te)).strip()} jendela)"
               f" · pembanding rumus v1: {pct(w1, n1)} ({n1} sinyal)")
         top = sorted(zip(feats, w), key=lambda kv: -abs(kv[1]))[:6]

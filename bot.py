@@ -3,6 +3,18 @@
 Bot Sinyal Prediction Market 5 Menit — BTC, ETH, SOL, XRP, HYPE  (versi 6)
 ===========================================================================
 
+Baru di versi 7:
+  - Peluang dihitung sesuai cara market diselesaikan: rata-rata harga Chainlink
+    60 detik (TWAP), bukan harga satu detik.
+  - Update ⏳ memakai data harga per detik (harga & volatilitas lebih segar).
+  - Sinyal awal dilewati saat pasar bergejolak tiba-tiba dan di sekitar jam
+    pergantian funding futures (07:00, 15:00, 23:00 WIB).
+  - Peluang dikoreksi otomatis dari hasil nyata di /stats (kalibrasi live).
+  - Opsional: dengan WORLD_API_KEY di .env, bot membaca harga batas resmi dan
+    persentase Up/Down di market (Phantom/World), memberi tanda ⭐ saat harga
+    market di bawah batas masuk, dan mencatat simulasi profit di /stats.
+  - Perintah /status untuk cek kondisi bot dari Telegram.
+
 Baru di versi 6:
   - Tampilan pesan Telegram baru: satu blok per koin dengan jarak antar baris,
     sinyal aktif di atas, koin yang dilewati diringkas di bawah.
@@ -44,6 +56,7 @@ Ini alat bantu, bukan jaminan untung. Lihat /stats sebelum memakai uang.
 """
 
 import json
+import re
 import math
 import os
 import sys
@@ -105,6 +118,14 @@ OB_WEIGHT = env_float("OB_WEIGHT", "0")                 # bobot order book (0 = 
 SKIP_LOW_VOL = os.environ.get("SKIP_LOW_VOL", "0") == "1"
 MID_UPDATES = [int(x) for x in os.environ.get("MID_UPDATES", "120,210").replace(" ", "").split(",") if x]
 
+TWAP_SEC = int(env_float("TWAP_SEC", "60"))            # hasil market = rata-rata harga 60 dtk (Chainlink TWAP)
+SHOCK_RATIO = env_float("SHOCK_RATIO", "3.0")           # SKIP sinyal awal bila gejolak 3 menit > 3× normal (0 = mati)
+FUNDING_SKIP = os.environ.get("FUNDING_SKIP", "1") == "1"
+CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"     # koreksi peluang dari hasil nyata
+WORLD_API_KEY = os.environ.get("WORLD_API_KEY", "").strip()
+WORLD_API = os.environ.get("WORLD_API", "https://api.world.xyz").rstrip("/")
+VERSION = "v7"
+
 COINS = {c: c + "USDT" for c in
          os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE").replace(" ", "").upper().split(",") if c}
 COINS.setdefault("BTC", "BTCUSDT")   # BTC selalu dipakai sebagai penunjuk arah
@@ -139,12 +160,13 @@ def load_state():
             with open(STATE_FILE, encoding="utf-8") as f:
                 s = json.load(f)
             for k, v in (("chat_ids", []), ("pending", {}), ("history", []), ("offset", 0),
-                         ("mid_pending", {}), ("mid_history", []), ("under_history", [])):
+                         ("mid_pending", {}), ("mid_history", []), ("under_history", []),
+                         ("trade_sim", [])):
                 s.setdefault(k, v)
             return s
         except Exception:
             pass
-    return {"chat_ids": [], "pending": {}, "history": [], "offset": 0, "mid_pending": {}, "mid_history": [], "under_history": []}
+    return {"chat_ids": [], "pending": {}, "history": [], "offset": 0, "mid_pending": {}, "mid_history": [], "under_history": [], "trade_sim": []}
 
 
 state = load_state()
@@ -206,6 +228,18 @@ def fetch_perp_klines(symbol, limit=60, start_ms=None, end_ms=None):
     if end_ms is not None:
         params["endTime"] = end_ms
     return [parse_kline(k) for k in binance("/fapi/v1/klines", params, FUTURES_HOSTS)]
+
+
+SEC_OK = {"ok": None}
+
+
+def fetch_1s(symbol, start_ms, limit=1000):
+    """Candle 1 detik (harga & volatilitas paling segar untuk update ⏳)."""
+    rows = [parse_kline(k) for k in binance("/api/v3/klines",
+                                            {"symbol": symbol, "interval": "1s", "limit": limit,
+                                             "startTime": start_ms})]
+    SEC_OK["ok"] = True
+    return rows
 
 
 def fetch_orderbook_imbalance(symbol, band=0.001):
@@ -355,28 +389,81 @@ def entry_limit(fair):
     return max(0.0, fair - max(0.01, min(FEE_MARGIN, fair * 0.2)))
 
 
-def touch_prob(price, ptb, vol_1m, seconds_left, side_up, target, step=10, sims=1500, seed=None):
+def eff_seconds(seconds_left):
+    """
+    Detik 'efektif' ketidakpastian yang tersisa bila hasil akhir = rata-rata harga
+    TWAP_SEC detik terakhir. Rata-rata meredam gerak di menit terakhir, jadi
+    ketidakpastiannya lebih kecil daripada sisa waktu apa adanya.
+    """
+    w = TWAP_SEC
+    if w <= 0:
+        return max(seconds_left, 1.0)
+    if seconds_left >= w:
+        return max(seconds_left - 2.0 * w / 3.0, 1.0)
+    return max(seconds_left ** 3 / (3.0 * w * w), 0.01)
+
+
+def norm_cdf(x):
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def dist_z(price, ptb, vol_1m, seconds_left, known_avg=None):
+    """Jarak perkiraan harga akhir (TWAP) ke Price to Beat, dalam satuan gerak wajar sisa waktu."""
+    mean = price
+    w = TWAP_SEC
+    if w > 0 and 0 < seconds_left < w and known_avg:
+        k = w - seconds_left
+        mean = (known_avg * k + price * seconds_left) / w
+    sigma = vol_1m * math.sqrt(eff_seconds(seconds_left) / 60)
+    return clip(math.log(mean / ptb) / (sigma or 1e-9), -8, 8)
+
+
+MID_FEATURES = ["dist_z", "mom1", "mom3", "taker3", "perp_taker3", "perp_taker10", "perp_basis", "btc_mom2"]
+
+
+def prob_up_from_distance(price, ptb, vol_1m, seconds_left, known_avg=None):
+    """Peluang harga akhir (TWAP) >= Price to Beat, dari jarak saat ini & sisa waktu."""
+    if seconds_left <= 0:
+        return 1.0 if (known_avg or price) >= ptb else 0.0
+    return norm_cdf(dist_z(price, ptb, vol_1m, seconds_left, known_avg))
+
+
+def touch_prob(price, ptb, vol_1m, seconds_left, side_up, target, step=10, sims=1500, seed=None,
+               known_avg=None):
     """
     Peluang persentase sisi pilihan (Up bila side_up) MENCAPAI `target` kapan saja
     sebelum jendela selesai, termasuk bila akhirnya menang (persentase -> 100%).
-    Simulasi harga acak (random walk) dengan volatilitas 1 menit saat ini.
+    Simulasi harga acak dengan volatilitas saat ini; hasil akhir = rata-rata TWAP.
     """
     import random
     rnd = random.Random(seed)
     n = max(1, int(seconds_left // step))
     sd = vol_1m * math.sqrt(step / 60)
     x0 = math.log(price / ptb)
+    w = TWAP_SEC
+    k0 = math.log(known_avg / ptb) if known_avg else None
+    known_w = (w - seconds_left) / w if (w > 0 and seconds_left < w and known_avg) else 0.0
     hit = 0
     for _ in range(sims):
         x = x0
+        in_win = []
         reached = False
         for k in range(1, n + 1):
             x += rnd.gauss(0, sd)
             rem = seconds_left - k * step
+            if w > 0 and rem < w:
+                in_win.append(x)
             if rem <= 0:
-                reached = (x >= 0) == side_up
+                if w > 0 and in_win:
+                    final = sum(in_win) / len(in_win)
+                    if known_w:
+                        final = known_w * k0 + (1 - known_w) * final
+                else:
+                    final = x
+                reached = (final >= 0) == side_up
                 break
-            p_up = norm_cdf(x / (vol_1m * math.sqrt(rem / 60) or 1e-9))
+            kavg = ptb * math.exp(sum(in_win) / len(in_win)) if in_win else None
+            p_up = norm_cdf(dist_z(ptb * math.exp(x), ptb, vol_1m, rem, kavg))
             if (p_up if side_up else 1 - p_up) >= target:
                 reached = True
                 break
@@ -384,25 +471,172 @@ def touch_prob(price, ptb, vol_1m, seconds_left, side_up, target, step=10, sims=
     return hit / sims
 
 
-def norm_cdf(x):
-    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+# ---------------------------------------------------------------------------
+# Kalibrasi live: koreksi peluang dari hasil nyata yang tercatat
+# ---------------------------------------------------------------------------
+
+CALIB = {"mid": {}, "sig": {}}
 
 
-def dist_z(price, ptb, vol_1m, seconds_left):
-    """Jarak harga ke Price to Beat dalam satuan 'gerak wajar' selama sisa waktu."""
-    sigma = vol_1m * math.sqrt(max(seconds_left, 1) / 60)
-    return clip(math.log(price / ptb) / (sigma or 1e-9), -8, 8)
+def _bucket(conf):
+    return min(9, max(0, int((conf - 0.5) * 20)))
 
 
-MID_FEATURES = ["dist_z", "mom1", "mom3", "taker3", "perp_taker3", "perp_taker10", "perp_basis", "btc_mom2"]
+def rebuild_calibration():
+    for kind, rows, key in (("mid", state.get("mid_history", []), "conf"),
+                            ("sig", state.get("history", []), "confidence")):
+        b = {}
+        for r in rows[-6000:]:
+            c = r.get(key)
+            if c is None:
+                continue
+            x = b.setdefault(_bucket(c), [0, 0, 0.0])
+            x[0] += 1
+            x[1] += 1 if r.get("win") else 0
+            x[2] += c
+        CALIB[kind] = b
 
 
-def prob_up_from_distance(price, ptb, vol_1m, seconds_left):
-    """Peluang harga akhir >= Price to Beat, dari jarak saat ini & sisa waktu."""
-    if seconds_left <= 0:
-        return 1.0 if price >= ptb else 0.0
-    sigma = vol_1m * math.sqrt(seconds_left / 60)
-    return norm_cdf(math.log(price / ptb) / (sigma or 1e-9))
+def calibrate(kind, conf):
+    """Geser peluang ke arah hasil nyata pada tingkat keyakinan serupa (butuh ≥50 contoh)."""
+    if not CALIBRATE:
+        return conf
+    n, w, s_ = CALIB.get(kind, {}).get(_bucket(conf), (0, 0, 0.0))
+    if n < 50:
+        return conf
+    weight = n / (n + 150.0)
+    return clip(conf + weight * (w / n - s_ / n), 0.5, 0.995)
+
+
+# ---------------------------------------------------------------------------
+# World (penyedia market di Phantom) — aktif bila WORLD_API_KEY diisi
+# ---------------------------------------------------------------------------
+
+WORLD = {"ok": None, "err": "", "cache": {}}
+
+
+def world_get(path, params=None):
+    url = WORLD_API + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    req = urllib.request.Request(url, headers={"x-api-key": WORLD_API_KEY, "Accept": "application/json",
+                                               "User-Agent": "signal-bot/7"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def _prob(x):
+    """Harga market -> 0..1 (menerima format 0.54 maupun 54)."""
+    v = _num(x)
+    if v is None:
+        return None
+    if v > 1.5:
+        v /= 100.0
+    return v if 0 < v < 1.0001 else None
+
+
+def _walk(obj):
+    if isinstance(obj, dict):
+        yield obj
+        for v in obj.values():
+            yield from _walk(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _walk(v)
+
+
+def _secs(x):
+    v = _num(x)
+    if v is None:
+        return None
+    return v / 1000 if v > 1e11 else v
+
+
+def world_market(coin, window_start):
+    """Market 5 menit World untuk koin & jendela ini (atau None)."""
+    if not WORLD_API_KEY:
+        return None
+    key = f"{coin}:{window_start}"
+    hit = WORLD["cache"].get(key)
+    if hit and time.time() - hit[0] < (300 if hit[1] else 45):
+        return hit[1]
+    series_t = f"WX{coin}5M"
+    found = None
+    try:
+        for status in ("active", "initialized"):
+            data = world_get("/api/v1/events", {"seriesTicker": series_t, "status": status,
+                                                "withNestedMarkets": "true", "limit": 20})
+            for d in _walk(data):
+                t = d.get("ticker")
+                if isinstance(t, str) and t.startswith(series_t + "-") and t.count("-") >= 2:
+                    ot = _secs(d.get("openTime"))
+                    if ot is not None and abs(ot - window_start) < 30:
+                        found = d
+                        break
+            if found:
+                break
+        WORLD.update(ok=True, err="" if found else f"market {series_t} untuk jendela ini belum ditemukan")
+    except Exception as e:
+        WORLD.update(ok=False, err=str(e)[:120])
+        log(f"World API: {e}")
+    WORLD["cache"][key] = (time.time(), found)
+    if len(WORLD["cache"]) > 200:
+        for k in sorted(WORLD["cache"], key=lambda k: WORLD["cache"][k][0])[:100]:
+            WORLD["cache"].pop(k, None)
+    return found
+
+
+def world_open_price(market, ref_price):
+    """Price to Beat resmi dari World; diterima hanya bila masuk akal (±3% dari harga Binance)."""
+    cands = []
+    for d in _walk(market):
+        for k in ("open_price", "openPrice"):
+            v = _num(d.get(k))
+            if v:
+                cands.append(v / 1e11 if v > 1e7 else v)
+    sub = market.get("yesSubTitle") or ""
+    m = re.search(r"\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)", sub)
+    if m:
+        cands.append(float(m.group(1).replace(",", "")))
+    for v in cands:
+        if ref_price and abs(v / ref_price - 1) < 0.03:
+            return v
+    return None
+
+
+def world_quotes(market):
+    """Harga beli (ask) Up & Down di market, 0..1."""
+    t = market.get("ticker")
+    up = down = None
+    try:
+        ob = world_get(f"/api/v1/market/{urllib.parse.quote(t)}/orderbook")
+        yes, no = ob.get("yes") or {}, ob.get("no") or {}
+        up, down = _prob(yes.get("ask")), _prob(no.get("ask"))
+        if down is None and _prob(yes.get("bid")) is not None:
+            down = 1 - _prob(yes.get("bid"))
+        if up is None and _prob(no.get("bid")) is not None:
+            up = 1 - _prob(no.get("bid"))
+        WORLD.update(ok=True)
+    except Exception as e:
+        WORLD.update(ok=False, err=str(e)[:120])
+        log(f"World orderbook {t}: {e}")
+    if up is None:
+        up = _prob(market.get("yesAsk"))
+    if down is None:
+        down = _prob(market.get("noAsk"))
+    return {"UP": up, "DOWN": down}
+
+
+def market_tag(ask, limit):
+    """Teks harga Phantom + ⭐ bila di bawah batas masuk."""
+    if ask is None:
+        return ""
+    return f" · Phantom {fmt_pct(ask)}" + (" ⭐" if ask <= limit else "")
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +649,22 @@ def series(candles, now_ms):
     if candles and candles[-1][6] >= now_ms:
         closes.append(candles[-1][4])          # harga saat ini (candle berjalan)
     return closes, [k[5] for k in closed], [k[7] for k in closed]
+
+
+def shock_ratio(closes):
+    """Gejolak 3 menit terakhir dibanding normal 30 menit (≥3 = lonjakan tiba-tiba, mis. berita)."""
+    c = closes[-34:]
+    if len(c) < 34:
+        return 0.0
+    base = stdev_logret(c[:-3])
+    r = [math.log(c[i] / c[i - 1]) for i in range(len(c) - 3, len(c))]
+    return math.sqrt(sum(x * x for x in r) / 3) / base
+
+
+def near_funding(window_start, minutes=5):
+    """Jendela dekat pergantian funding futures (00:00, 08:00, 16:00 UTC = 07:00, 15:00, 23:00 WIB)."""
+    m = (window_start % 86400) / 60
+    return min(abs(m - f) for f in (0, 480, 960, 1440)) <= minutes
 
 
 def make_signal(coin, candles, btc_candles, window_start, now_ms=None, ob_imb=None, perp_candles=None):
@@ -441,9 +691,14 @@ def make_signal(coin, candles, btc_candles, window_start, now_ms=None, ob_imb=No
         direction, reason = "SKIP", "lemah"
     elif SKIP_LOW_VOL and model.get("vol_p20") and vol < model["vol_p20"]:
         direction, reason = "SKIP", "pasar sepi"
+    elif SHOCK_RATIO and shock_ratio(closes) > SHOCK_RATIO:
+        direction, reason = "SKIP", "bergejolak"
+    elif FUNDING_SKIP and near_funding(window_start):
+        direction, reason = "SKIP", "jam funding"
+    shown = calibrate("sig", conf)
     return {
         "direction": direction, "confidence": round(conf, 4), "p_up": round(p_up, 4),
-        "max_buy": round(entry_limit(conf), 2), "price": closes[-1],
+        "shown": round(shown, 4), "max_buy": round(entry_limit(shown), 2), "price": closes[-1],
         "vol": vol, "reason": reason, "ob": None if ob_imb is None else round(ob_imb, 3),
         "features": {k: round(v, 3) for k, v in f.items()},
     }
@@ -563,8 +818,9 @@ def format_signals(window_start, signals, title="⏱ SINYAL 5 MENIT"):
             lines += [
                 SEP,
                 f"{ICON[d]} {coin_title(coin)} · <b>{WORD[d]}</b>",
-                f"Keyakinan bot: {fmt_pct(s['confidence'])}",
-                f"👉 Masuk <b>{SIDE[d]}</b> jika di Phantom <b>≤ {fmt_pct(s['max_buy'])}</b>",
+                f"Keyakinan bot: {fmt_pct(s.get('shown', s['confidence']))}",
+                f"👉 Masuk <b>{SIDE[d]}</b> jika di Phantom <b>≤ {fmt_pct(s['max_buy'])}</b>"
+                + market_tag(s.get("ask"), s["max_buy"]),
                 "",
             ]
     else:
@@ -577,6 +833,8 @@ def format_signals(window_start, signals, title="⏱ SINYAL 5 MENIT"):
                 lines.append(f"   {coin} — data gagal")
             elif s["reason"] == "nonaktif":
                 lines.append(f"   {coin} — nonaktif")
+            elif s["reason"] in ("bergejolak", "jam funding", "pasar sepi"):
+                lines.append(f"   {coin} — {s['reason']}")
             else:
                 lines.append(f"   {coin} — lemah ({fmt_pct(s['confidence'])})")
         lines.append("")
@@ -654,8 +912,51 @@ def stats_text():
         out.append("</pre>")
         out.append("<i>'Naik ke target' dicek dari update ⏳ berikutnya & hasil akhir, jadi angka "
                    "nyata cenderung lebih rendah dari kenyataan di Phantom (pergerakan di antara update tidak terlihat).</i>")
+    with lock:
+        sims = list(state["trade_sim"])
+    if sims:
+        out += ["<b>💰 Simulasi: masuk hanya saat ⭐ ($1 per posisi)</b>", "<pre>",
+                "Jenis    n    menang  profit"]
+        for kind in ("awal", "update", "murah", "SEMUA"):
+            rows = [r for r in sims if kind == "SEMUA" or r["kind"] == kind]
+            if rows:
+                pnl = sum((1 / r["ask"] - 1) if r["win"] else -1 for r in rows)
+                wr = sum(r["win"] for r in rows) / len(rows) * 100
+                out.append(f"{kind:<7}{len(rows):>4}   {wr:4.0f}%  {pnl:+7.2f}$")
+        out.append("</pre>")
+        out.append("<i>Profit = andai Anda masuk $1 di harga Phantom saat itu, ditahan sampai akhir.</i>")
     out.append("<i>Akurasi harus lebih tinggi dari harga yang Anda bayar (mis. bayar 55% di Phantom → butuh akurasi &gt;55%).</i>")
     return "\n".join(out)
+
+
+def status_text():
+    with lock:
+        n_hist, n_mid = len(state["history"]), len(state["mid_history"])
+        subs = len(state["chat_ids"])
+    if not WORLD_API_KEY:
+        world = "belum aktif (isi WORLD_API_KEY di .env)"
+    elif WORLD["ok"] is None:
+        world = "menunggu jendela berikutnya"
+    elif WORLD["ok"] and not WORLD["err"]:
+        world = "✅ terhubung"
+    else:
+        world = f"⚠️ {WORLD['err'] or 'gagal'}"
+    lines = [
+        f"<b>🩺 STATUS BOT {VERSION}</b>", "",
+        f"Model: {TRAINED_AT or 'rumus v1 (belum di-backtest)'}",
+        f"Koin: {' · '.join(COINS)}",
+        f"Pelanggan: {subs}",
+        "",
+        f"Data futures: {'✅' if PERP_OK['ok'] else '⚠️ tidak tersedia'}",
+        f"Data 1 detik: {'✅' if SEC_OK['ok'] else ('menunggu update ⏳' if SEC_OK['ok'] is None else '⚠️ tidak tersedia')}",
+        f"World/Phantom: {world}",
+        "",
+        f"Hasil TWAP: {TWAP_SEC} dtk · Update ⏳: {', '.join(str(x) for x in MID_UPDATES)} dtk",
+        f"Filter: gejolak {'≥' + str(SHOCK_RATIO) + '×' if SHOCK_RATIO else 'mati'} · "
+        f"jam funding {'aktif' if FUNDING_SKIP else 'mati'}",
+        f"Kalibrasi live: {'aktif' if CALIBRATE else 'mati'} ({n_hist} sinyal, {n_mid} update tercatat)",
+    ]
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -664,9 +965,14 @@ def stats_text():
 
 def signal_round(window_start):
     signals = compute_all(window_start)
+    for c, s in signals.items():
+        if s and s["direction"] != "SKIP":
+            m = world_market(c, window_start)
+            if m:
+                s["ask"] = world_quotes(m).get(s["direction"])
     with lock:
         state["pending"][str(window_start)] = {
-            c: {k: s[k] for k in ("direction", "confidence", "p_up")}
+            c: {k: s.get(k) for k in ("direction", "confidence", "p_up", "max_buy", "ask")}
             for c, s in signals.items() if s and s["direction"] != "SKIP"
         }
         save_state()
@@ -676,29 +982,66 @@ def signal_round(window_start):
     broadcast(format_signals(window_start, signals))
 
 
-def mid_snapshot(coin, window_start, now_ms, spot, btc, perp):
+def mid_snapshot(coin, window_start, now_ms, spot, btc, perp, market=None):
     """
     Harga sekarang vs Price to Beat dan peluang Up.
-    Bila backtest membuktikan model gabungan lebih tepat, peluang memakai
-    jarak ke batas + fitur pasar (tekanan beli futures, momentum, BTC);
-    selain itu hanya dari jarak ke batas & sisa waktu.
+    - Harga & volatilitas dari candle 1 detik bila tersedia (lebih segar).
+    - Price to Beat: angka resmi World bila ada API key; selain itu perkiraan
+      rata-rata 60 detik sebelum jendela (cara Chainlink TWAP).
+    - Peluang memakai model gabungan bila backtest membuktikan lebih tepat.
     """
-    first = next((x for x in spot if x[0] == window_start * 1000), None)
-    if not first:
-        raise RuntimeError("candle awal jendela tidak ada")
     closes, vols, tbvs = series(spot, now_ms)
     btc_closes = series(btc, now_ms)[0] if (coin != "BTC" and btc) else None
     p_series = series(perp, now_ms) if perp else None
     f, vol = compute_features(closes, vols, tbvs, window_start, btc_closes, p_series)
-    price, ptb = closes[-1], first[1]
+    price = closes[-1]
+    ws_ms = window_start * 1000
+    sec = None
+    try:
+        sec = fetch_1s(COINS[coin], ws_ms - max(TWAP_SEC, 1) * 1000)
+        sec = [k for k in sec if k[0] <= now_ms]
+    except Exception as e:
+        if SEC_OK["ok"] is not False:
+            log(f"Data 1 detik tidak tersedia ({e}); memakai candle 1 menit")
+        SEC_OK["ok"] = False
+    if sec:
+        price = sec[-1][4]
+        pts = [k[4] for k in sec if k[0] >= now_ms - 180_000][::5]
+        if len(pts) > 10:
+            vs = stdev_logret(pts) * math.sqrt(12)          # sampel 5 dtk -> per menit
+            vol = math.sqrt(0.5 * vol * vol + 0.5 * vs * vs)
+    # Price to Beat
+    ptb, src = None, "perkiraan"
+    if market:
+        ptb = world_open_price(market, price)
+        if ptb:
+            src = "resmi"
+    if ptb is None and sec and TWAP_SEC > 0:
+        pre = [k[4] for k in sec if ws_ms - TWAP_SEC * 1000 <= k[0] < ws_ms]
+        if len(pre) >= TWAP_SEC * 0.5:
+            ptb = sum(pre) / len(pre)
+    if ptb is None:
+        prev = next((x for x in spot if x[0] == ws_ms - 60_000), None)
+        first = next((x for x in spot if x[0] == ws_ms), None)
+        if TWAP_SEC > 0 and prev:
+            ptb = (prev[1] + prev[4]) / 2
+        elif first:
+            ptb = first[1]
+        else:
+            raise RuntimeError("candle awal jendela tidak ada")
     left = window_start + WINDOW - now_ms / 1000
-    f["dist_z"] = dist_z(price, ptb, vol, left)
+    known = None
+    if sec and TWAP_SEC > 0 and left < TWAP_SEC:
+        kp = [k[4] for k in sec if k[0] >= ws_ms + (WINDOW - TWAP_SEC) * 1000]
+        known = sum(kp) / len(kp) if kp else None
+    f["dist_z"] = dist_z(price, ptb, vol, left, known)
     mid = MODELS[coin].get("mid")
     if mid and mid.get("use"):
         p_up, how = predict(mid, f), "gabungan"
     else:
         p_up, how = norm_cdf(f["dist_z"]), "jarak"
-    return price, ptb, p_up, how, vol
+    return {"price": price, "ptb": ptb, "p_up": p_up, "how": how, "vol": vol, "known": known,
+            "src": src, "left": left}
 
 
 def mid_update(window_start):
@@ -721,28 +1064,40 @@ def mid_update(window_start):
                 perp = fetch_perp_klines(sym, limit=HISTORY)
             except Exception:
                 perp = None
+        market = world_market(coin, window_start)
         try:
-            price, ptb, p_up, how, vol = mid_snapshot(coin, window_start, now_ms, data[coin], data.get("BTC"), perp)
+            snap = mid_snapshot(coin, window_start, now_ms, data[coin], data.get("BTC"), perp, market)
         except Exception as e:
             log(f"update {coin}: {e}")
             continue
+        price, ptb, p_up, vol = snap["price"], snap["ptb"], snap["p_up"], snap["vol"]
+        quotes = world_quotes(market) if market else {}
         record[coin] = round(p_up, 4)
         side = "UP" if p_up >= 0.5 else "DOWN"
         under = "DOWN" if side == "UP" else "UP"
-        p, pu = max(p_up, 1 - p_up), min(p_up, 1 - p_up)
-        left = window_start + WINDOW - now_ms / 1000
+        p = calibrate("mid", max(p_up, 1 - p_up))
+        pu = 1 - p
+        left = snap["left"]
         mark = ""
         if coin in pend:
             mark = " ✅" if pend[coin]["direction"] == side else " ⚠️"
+        lim = entry_limit(p)
         block = [
             f"<b>{coin}</b> {fmt_price(price)} ({fmt_change(price / ptb - 1)}){mark}",
-            f"{ICON[side]} {SIDE[side]} {fmt_pct(p)} · masuk <b>≤{fmt_pct(entry_limit(p))}</b>",
+            f"{ICON[side]} {SIDE[side]} {fmt_pct(p)} · masuk <b>≤{fmt_pct(lim)}</b>"
+            + market_tag(quotes.get(side), lim),
         ]
+        if quotes:
+            record[coin + ":q"] = {"side": side, "p": round(p, 4), "lim": round(lim, 4), "ask": quotes.get(side),
+                                   "under": under, "pu": round(pu, 4), "ulim": round(entry_limit(pu), 4),
+                                   "uask": quotes.get(under)}
         if UNDERDOG_MIN <= pu <= UNDERDOG_MAX:
             target = min(0.95, pu + TARGET_PP)
-            t = touch_prob(price, ptb, vol, left, under == "UP", target)
-            block.append(f"🎯 {SIDE[under]} {fmt_pct(pu)} · masuk <b>≤{fmt_pct(entry_limit(pu))}</b>"
-                         f" · naik ke {fmt_pct(target)}: {fmt_pct(t)}")
+            t = touch_prob(price, ptb, vol, left, under == "UP", target, known_avg=snap["known"])
+            ulim = entry_limit(pu)
+            block.append(f"🎯 {SIDE[under]} {fmt_pct(pu)} · masuk <b>≤{fmt_pct(ulim)}</b>"
+                         + market_tag(quotes.get(under), ulim)
+                         + f" · naik ke {fmt_pct(target)}: {fmt_pct(t)}")
             record[coin + ":t"] = [round(pu, 4), round(target, 4), round(t, 4), under]
         block.append("")
         lines += block
@@ -756,7 +1111,8 @@ def mid_update(window_start):
     a = datetime.fromtimestamp(window_start, WIB)
     span = f"{a:%H:%M}–{a + timedelta(seconds=WINDOW):%H:%M}"
     head = [f"<b>⏳ UPDATE · sisa {int(left)//60}:{int(left)%60:02d} · {span}</b>", ""]
-    foot = ["<i>(%) = perubahan dari batas · 🎯 = sisi murah · ✅/⚠️ = sinyal awal searah/berbalik</i>"]
+    foot = ["<i>(%) = perubahan dari batas · 🎯 = sisi murah · ✅/⚠️ = sinyal awal searah/berbalik"
+            + (" · ⭐ = harga Phantom di bawah batas masuk" if WORLD_API_KEY else "") + "</i>"]
     broadcast("\n".join(head + lines + foot))
 
 
@@ -771,10 +1127,15 @@ def evaluate_round(window_start):
     outcomes = {}
     for coin in coins:
         try:
-            k = fetch_klines(COINS[coin], limit=5, start_ms=window_start * 1000)
-            if len(k) < 5 or k[0][0] != window_start * 1000:
+            ws_ms = window_start * 1000
+            k = fetch_klines(COINS[coin], limit=6, start_ms=ws_ms - 60_000)
+            if len(k) < 6 or k[0][0] != ws_ms - 60_000 or k[5][0] != ws_ms + 240_000:
                 raise RuntimeError("candle jendela belum lengkap")
-            o, c = k[0][1], k[4][4]
+            if TWAP_SEC > 0:
+                # perkiraan TWAP 60 dtk: rata-rata menit sebelum jendela vs menit terakhir
+                o, c = (k[0][1] + k[0][4]) / 2, (k[5][1] + k[5][4]) / 2
+            else:
+                o, c = k[1][1], k[5][4]
             outcomes[coin] = (o, c, "UP" if c >= o else "DOWN")
         except Exception as e:
             log(f"Evaluasi {coin} gagal: {e}")
@@ -785,6 +1146,10 @@ def evaluate_round(window_start):
             results.append((coin, sig, o, c, outcome, outcome == sig["direction"]))
     with lock:
         for coin, sig, o, c, outcome, win in results:
+            ask = sig.get("ask")
+            if ask is not None and sig.get("max_buy") is not None and ask <= sig["max_buy"]:
+                state["trade_sim"].append({"window": window_start, "coin": coin, "kind": "awal",
+                                           "ask": ask, "win": win})
             state["history"].append({
                 "window": window_start, "coin": coin, "direction": sig["direction"],
                 "confidence": sig["confidence"], "open": o, "close": c,
@@ -800,6 +1165,14 @@ def evaluate_round(window_start):
                         "window": window_start, "coin": coin, "off": off,
                         "conf": round(max(val, 1 - val), 4), "win": (val >= 0.5) == up,
                     })
+                q = rec.get(coin + ":q")
+                if q and coin in outcomes:
+                    res = outcomes[coin][2]
+                    for kind, sd, ask, lim in (("update", q["side"], q.get("ask"), q["lim"]),
+                                               ("murah", q["under"], q.get("uask"), q["ulim"])):
+                        if ask is not None and ask <= lim:
+                            state["trade_sim"].append({"window": window_start, "coin": coin, "kind": kind,
+                                                       "ask": ask, "win": res == sd})
                 u = rec.get(coin + ":t")
                 if u and coin in outcomes:
                     pu, target, t, side = u
@@ -814,6 +1187,7 @@ def evaluate_round(window_start):
         state["history"] = state["history"][-5000:]
         state["mid_history"] = state["mid_history"][-20000:]
         state["under_history"] = state["under_history"][-20000:]
+        state["trade_sim"] = state["trade_sim"][-20000:]
         state["pending"].pop(key, None)
         state["mid_pending"].pop(key, None)
         for store in (state["pending"], state["mid_pending"]):
@@ -821,6 +1195,7 @@ def evaluate_round(window_start):
                 if int(k2) < time.time() - 3600:
                     store.pop(k2, None)
         save_state()
+        rebuild_calibration()
     if results and SEND_RESULTS:
         wins = sum(1 for r in results if r[5])
         lines = ["<b>📋 HASIL</b>", f"🕐 {fmt_window(window_start)}", ""]
@@ -839,7 +1214,7 @@ def evaluate_round(window_start):
 # ---------------------------------------------------------------------------
 
 HELP = (
-    "<b>🤖 Bot Sinyal 5 Menit v6</b>\n"
+    "<b>🤖 Bot Sinyal 5 Menit v7</b>\n"
     + " · ".join(COINS) + "\n\n"
     "<b>⏱ Sinyal</b> — ±" + str(LEAD_SECONDS) + " detik sebelum tiap jendela\n"
     "🟢 NAIK → beli Up\n"
@@ -849,6 +1224,7 @@ HELP = (
     "Masuk hanya jika persentase di Phantom 55% atau lebih kecil.\n\n"
     "<b>⏳ Update</b> — 2× per jendela (sisa 3:00 dan 1:30)\n"
     "Harga sekarang vs batas, dan peluang wajar tiap sisi.\n\n"
+    "<b>⭐</b> — harga di Phantom sedang di bawah batas masuk (butuh WORLD_API_KEY)\n\n"
     "<b>🎯 Sisi murah</b>\n"
     "Persentase kecil yang masih punya peluang. Tahan sampai akhir (🏁), "
     "atau jual di Phantom saat persentasenya naik ke target (📈).\n\n"
@@ -863,6 +1239,7 @@ HELP = (
 BOT_COMMANDS = [
     ("now", "🔎 Bacaan pasar sekarang"),
     ("stats", "📊 Akurasi sinyal & update"),
+    ("status", "🩺 Kondisi bot & koneksi data"),
     ("help", "❓ Arti simbol & cara pakai"),
     ("start", "✅ Mulai terima sinyal"),
     ("stop", "⏸ Berhenti terima sinyal"),
@@ -901,6 +1278,8 @@ def handle(chat_id, text):
         send(chat_id, format_signals(nb, compute_all(nb), title="🔎 BACAAN SEKARANG"))
     elif cmd == "/stats":
         send(chat_id, stats_text())
+    elif cmd == "/status":
+        send(chat_id, status_text())
     else:
         send(chat_id, HELP)
 
@@ -974,9 +1353,10 @@ def main():
         return
     if not TOKEN:
         sys.exit("TELEGRAM_BOT_TOKEN belum diisi di file .env")
+    rebuild_calibration()
     me = tg("getMe")["result"]
     register_commands()
-    log(f"Bot @{me['username']} berjalan (v6, model: {TRAINED_AT or 'rumus v1'}).")
+    log(f"Bot @{me['username']} berjalan (v7, model: {TRAINED_AT or 'rumus v1'}).")
     with lock:
         for cid in ALLOWED_CHAT_IDS:
             if cid not in state["chat_ids"]:
