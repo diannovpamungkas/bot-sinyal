@@ -6,6 +6,9 @@
 #                           model dilatih ulang bila backtest.py berubah atau ada koin tanpa model
 set -e
 cd /root/bot
+# Cegah dua update berjalan bersamaan
+exec 9>/tmp/bot-update.lock
+flock -n 9 || { echo "Update lain sedang berjalan, dilewati."; exit 0; }
 REPO="diannovpamungkas/bot-sinyal"
 API="https://api.github.com/repos/$REPO"
 MODE="${1:-full}"

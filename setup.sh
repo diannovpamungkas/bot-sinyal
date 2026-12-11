@@ -25,11 +25,21 @@ chmod +x update.sh
 ln -sf /root/bot/update.sh /usr/local/bin/update-bot
 
 # 5) Jadwal: cek GitHub tiap 10 menit, latih ulang model tiap Minggu 02:00 WIB
-( crontab -l 2>/dev/null | grep -v 'update.sh\|backtest.py' ;
-  echo "*/10 * * * * /root/bot/update.sh --auto >> /root/bot/update.log 2>&1" ;
-  echo "0 19 * * 6 cd /root/bot && /usr/bin/python3 backtest.py --days 90 > backtest.log 2>&1 && systemctl restart sinyalbot"
-) | crontab -
+CRON_TMP=$(mktemp)
+crontab -l 2>/dev/null | grep -v 'update.sh\|backtest.py' > "$CRON_TMP" || true
+echo "*/10 * * * * /root/bot/update.sh --auto >> /root/bot/update.log 2>&1" >> "$CRON_TMP"
+echo "0 19 * * 6 cd /root/bot && /usr/bin/python3 backtest.py --days 90 > backtest.log 2>&1 && systemctl restart sinyalbot" >> "$CRON_TMP"
+crontab "$CRON_TMP"
+rm -f "$CRON_TMP"
+if crontab -l | grep -q 'update.sh --auto'; then
+  echo "✅ Jadwal otomatis terpasang:"
+  crontab -l | sed 's/^/   /'
+else
+  echo "❌ Jadwal otomatis GAGAL terpasang"
+  exit 1
+fi
 
-echo "✅ Update otomatis terpasang. Memasang versi terbaru & melatih model di latar belakang…"
-nohup /root/bot/update.sh > /root/bot/update.log 2>&1 &
+echo "✅ Memasang versi terbaru dari GitHub di latar belakang (model dilatih ulang hanya jika perlu)…"
+rm -f /root/bot/.last_sha
+nohup /root/bot/update.sh --auto >> /root/bot/update.log 2>&1 &
 echo "   Pantau dengan:  tail -f /root/bot/update.log   (Ctrl+C untuk berhenti memantau)"

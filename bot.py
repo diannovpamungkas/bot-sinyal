@@ -103,7 +103,7 @@ UNDERDOG_MAX = env_float("UNDERDOG_MAX", "0.45")       #   UNDERDOG_MIN dan UNDE
 TARGET_PP = env_float("TARGET_PP", "0.10")             # target jual: +10 poin persen dari harga wajar
 OB_WEIGHT = env_float("OB_WEIGHT", "0")                 # bobot order book (0 = mati)
 SKIP_LOW_VOL = os.environ.get("SKIP_LOW_VOL", "0") == "1"
-MID_UPDATES = [int(x) for x in os.environ.get("MID_UPDATES", "90,150,210").replace(" ", "").split(",") if x]
+MID_UPDATES = [int(x) for x in os.environ.get("MID_UPDATES", "120,210").replace(" ", "").split(",") if x]
 
 COINS = {c: c + "USDT" for c in
          os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE").replace(" ", "").upper().split(",") if c}
@@ -847,7 +847,7 @@ HELP = (
     "⚪ Lewati → jangan masuk\n\n"
     "<b>👉 Masuk jika ≤ 55%</b>\n"
     "Masuk hanya jika persentase di Phantom 55% atau lebih kecil.\n\n"
-    "<b>⏳ Update</b> — 3× per jendela\n"
+    "<b>⏳ Update</b> — 2× per jendela (sisa 3:00 dan 1:30)\n"
     "Harga sekarang vs batas, dan peluang wajar tiap sisi.\n\n"
     "<b>🎯 Sisi murah</b>\n"
     "Persentase kecil yang masih punya peluang. Tahan sampai akhir (🏁), "
