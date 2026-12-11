@@ -860,6 +860,25 @@ HELP = (
 )
 
 
+BOT_COMMANDS = [
+    ("now", "🔎 Bacaan pasar sekarang"),
+    ("stats", "📊 Akurasi sinyal & update"),
+    ("help", "❓ Arti simbol & cara pakai"),
+    ("start", "✅ Mulai terima sinyal"),
+    ("stop", "⏸ Berhenti terima sinyal"),
+]
+
+
+def register_commands():
+    """Daftarkan perintah agar Telegram menampilkan saran saat mengetik '/'."""
+    try:
+        tg("setMyCommands", commands=json.dumps(
+            [{"command": c, "description": d} for c, d in BOT_COMMANDS], ensure_ascii=False))
+        log("Daftar perintah Telegram diperbarui.")
+    except Exception as e:
+        log(f"Gagal mendaftarkan perintah: {e}")
+
+
 def handle(chat_id, text):
     cmd = text.strip().split()[0].split("@")[0].lower() if text.strip() else ""
     if ALLOWED_CHAT_IDS and chat_id not in ALLOWED_CHAT_IDS:
@@ -956,6 +975,7 @@ def main():
     if not TOKEN:
         sys.exit("TELEGRAM_BOT_TOKEN belum diisi di file .env")
     me = tg("getMe")["result"]
+    register_commands()
     log(f"Bot @{me['username']} berjalan (v6, model: {TRAINED_AT or 'rumus v1'}).")
     with lock:
         for cid in ALLOWED_CHAT_IDS:
