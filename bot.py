@@ -731,31 +731,18 @@ def mid_update(window_start):
         under = "DOWN" if side == "UP" else "UP"
         p, pu = max(p_up, 1 - p_up), min(p_up, 1 - p_up)
         left = window_start + WINDOW - now_ms / 1000
-        status = ""
+        mark = ""
         if coin in pend:
-            status = "✅ sinyal awal masih searah" if pend[coin]["direction"] == side else "⚠️ sinyal awal berbalik"
+            mark = " ✅" if pend[coin]["direction"] == side else " ⚠️"
         block = [
-            SEP,
-            f"🪙 {coin_title(coin)}   {fmt_price(price)}",
-            f"Batas {fmt_price(ptb)} ({fmt_change(price / ptb - 1)})",
-        ]
-        if status:
-            block.append(status)
-        block += [
-            "",
-            f"{ICON[side]} <b>{SIDE[side]}</b> · wajar {fmt_pct(p)}",
-            f"👉 Masuk jika ≤ <b>{fmt_pct(entry_limit(p))}</b>",
+            f"<b>{coin}</b> {fmt_price(price)} ({fmt_change(price / ptb - 1)}){mark}",
+            f"{ICON[side]} {SIDE[side]} {fmt_pct(p)} · masuk <b>≤{fmt_pct(entry_limit(p))}</b>",
         ]
         if UNDERDOG_MIN <= pu <= UNDERDOG_MAX:
             target = min(0.95, pu + TARGET_PP)
             t = touch_prob(price, ptb, vol, left, under == "UP", target)
-            block += [
-                "",
-                f"🎯 <b>{SIDE[under]} murah</b> · wajar {fmt_pct(pu)}",
-                f"👉 Masuk jika ≤ <b>{fmt_pct(entry_limit(pu))}</b>",
-                f"📈 Naik ke {fmt_pct(target)}: peluang {fmt_pct(t)}",
-                f"🏁 Menang di akhir: peluang {fmt_pct(pu)}",
-            ]
+            block.append(f"🎯 {SIDE[under]} {fmt_pct(pu)} · masuk <b>≤{fmt_pct(entry_limit(pu))}</b>"
+                         f" · naik ke {fmt_pct(target)}: {fmt_pct(t)}")
             record[coin + ":t"] = [round(pu, 4), round(target, 4), round(t, 4), under]
         block.append("")
         lines += block
@@ -766,8 +753,10 @@ def mid_update(window_start):
         state["mid_pending"].setdefault(str(window_start), []).append([off, record])
         save_state()
     left = window_start + WINDOW - now_ms / 1000
-    head = [f"<b>⏳ UPDATE · sisa {int(left)//60}:{int(left)%60:02d}</b>", f"🕐 {fmt_window(window_start)}", ""]
-    foot = ["<i>Batas = harga Binance di awal jendela; di Phantom bisa sedikit beda.</i>"]
+    a = datetime.fromtimestamp(window_start, WIB)
+    span = f"{a:%H:%M}–{a + timedelta(seconds=WINDOW):%H:%M}"
+    head = [f"<b>⏳ UPDATE · sisa {int(left)//60}:{int(left)%60:02d} · {span}</b>", ""]
+    foot = ["<i>(%) = perubahan dari batas · 🎯 = sisi murah · ✅/⚠️ = sinyal awal searah/berbalik</i>"]
     broadcast("\n".join(head + lines + foot))
 
 
