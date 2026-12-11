@@ -1,27 +1,48 @@
 #!/bin/bash
-# Ambil bot.py & backtest.py terbaru dari GitHub, latih model, lalu restart bot.
-#   update-bot             -> unduh + latih model (90 hari) + restart
-#   update-bot --no-train  -> unduh + restart saja (cepat, untuk perubahan tampilan)
+# Ambil versi terbaru bot dari GitHub lalu restart bot.
+#   update-bot           -> unduh + latih model (90 hari) + restart
+#   update-bot --no-train-> unduh + restart saja
+#   update-bot --auto    -> dipakai jadwal otomatis: hanya jalan bila ada versi baru di GitHub;
+#                           model dilatih ulang bila backtest.py berubah atau ada koin tanpa model
 set -e
 cd /root/bot
 REPO="diannovpamungkas/bot-sinyal"
+API="https://api.github.com/repos/$REPO"
+MODE="${1:-full}"
 
+SHA=$(curl -fsSL "$API/commits/main" | python3 -c "import sys,json;print(json.load(sys.stdin)['sha'])")
+if [ "$MODE" = "--auto" ] && [ "$SHA" = "$(cat .last_sha 2>/dev/null)" ]; then
+  exit 0
+fi
+
+OLD_BT=$(sha256sum backtest.py 2>/dev/null | cut -d' ' -f1)
 for f in bot.py backtest.py update.sh; do
-  curl -fsSL -H "Accept: application/vnd.github.raw" \
-    "https://api.github.com/repos/$REPO/contents/$f" -o "$f.new"
+  curl -fsSL -H "Accept: application/vnd.github.raw" "$API/contents/$f?ref=$SHA" -o "$f.new"
 done
 python3 -m py_compile bot.py.new
 python3 -m py_compile backtest.py.new
 for f in bot.py backtest.py update.sh; do mv "$f.new" "$f"; done
 chmod +x update.sh
-echo "✅ File terbaru dari GitHub sudah dipasang."
+echo "$(date '+%F %T') ✅ Versi ${SHA:0:7} dari GitHub dipasang."
 
-if [ "$1" != "--no-train" ]; then
+TRAIN=0
+if [ "$MODE" = "full" ]; then TRAIN=1; fi
+if [ "$MODE" = "--auto" ]; then
+  [ "$OLD_BT" != "$(sha256sum backtest.py | cut -d' ' -f1)" ] && TRAIN=1
+  python3 - <<'PY' || TRAIN=1
+import json, sys
+import bot
+models = json.load(open(bot.WEIGHTS_FILE))["models"]
+sys.exit(0 if all(c in models for c in bot.COINS) else 1)
+PY
+fi
+if [ "$TRAIN" = "1" ]; then
   echo "⏳ Melatih model (5–10 menit)…"
-  python3 backtest.py --days 90
+  python3 backtest.py --days 90 > backtest.log 2>&1 || echo "❌ Pelatihan gagal, lihat backtest.log"
 fi
 
 systemctl restart sinyalbot
+echo "$SHA" > .last_sha
 sleep 3
 if systemctl is-active --quiet sinyalbot; then
   echo "✅ Bot berjalan dengan versi terbaru."
