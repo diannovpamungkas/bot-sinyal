@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Bot Sinyal Prediction Market 5 Menit — BTC, ETH, SOL, XRP, HYPE  (versi 6)
+Bot Sinyal Prediction Market 5 Menit — BTC, ETH, SOL, XRP, HYPE, ZEC
 ===========================================================================
 
 Baru di versi 7:
@@ -127,8 +127,10 @@ WORLD_API = os.environ.get("WORLD_API", "https://api.world.xyz").rstrip("/")
 VERSION = "v7"
 
 COINS = {c: c + "USDT" for c in
-         os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE").replace(" ", "").upper().split(",") if c}
-COINS.setdefault("BTC", "BTCUSDT")   # BTC selalu dipakai sebagai penunjuk arah
+         os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE,ZEC").replace(" ", "").upper().split(",") if c}
+# Koin bawaan selalu ikut dipantau, ditambah koin lain dari COINS di .env
+for _c in ("BTC", "ETH", "SOL", "XRP", "HYPE", "ZEC"):
+    COINS.setdefault(_c, _c + "USDT")   # BTC juga dipakai sebagai penunjuk arah
 WINDOW = 300
 WIB = timezone(timedelta(hours=7))
 STATE_FILE = os.path.join(BASE_DIR, "state.json")
