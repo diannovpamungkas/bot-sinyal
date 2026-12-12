@@ -109,6 +109,10 @@ ALLOWED_CHAT_IDS = {
 MIN_CONF_OVERRIDE = float(os.environ["MIN_CONFIDENCE"]) if os.environ.get("MIN_CONFIDENCE") else None
 # Ambang minimum sinyal awal untuk semua koin. Data live: keyakinan <62% hanya ~53–56% benar.
 MIN_CONF_FLOOR = env_float("MIN_CONF_FLOOR", "0.62")
+# Koin yang terbukti lebih akurat di data live boleh sedikit lebih longgar.
+COIN_FLOORS = {"BTC": 0.60, "ETH": 0.60, "HYPE": 0.60}
+# Sinyal di bawah ambang tapi ≥ PANTAU_MIN ditampilkan sebagai "👀 Pantau" (bukan rekomendasi masuk).
+PANTAU_MIN = env_float("PANTAU_MIN", "0.58")
 FORCE_ALL = os.environ.get("FORCE_ALL", "0") == "1"     # 1 = beri sinyal walau koin dinonaktifkan
 LEAD_SECONDS = int(env_float("LEAD_SECONDS", "20"))     # kirim N detik sebelum jendela
 SEND_RESULTS = os.environ.get("SEND_RESULTS", "1") == "1"
@@ -126,7 +130,7 @@ FUNDING_SKIP = os.environ.get("FUNDING_SKIP", "1") == "1"
 CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"     # koreksi peluang dari hasil nyata
 WORLD_API_KEY = os.environ.get("WORLD_API_KEY", "").strip()
 WORLD_API = os.environ.get("WORLD_API", "https://api.world.xyz").rstrip("/")
-VERSION = "v7.1"
+VERSION = "v7.2"
 
 COINS = {c: c + "USDT" for c in
          os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE,ZEC").replace(" ", "").upper().split(",") if c}
@@ -165,12 +169,12 @@ def load_state():
                 s = json.load(f)
             for k, v in (("chat_ids", []), ("pending", {}), ("history", []), ("offset", 0),
                          ("mid_pending", {}), ("mid_history", []), ("under_history", []),
-                         ("trade_sim", [])):
+                         ("trade_sim", []), ("watch_history", [])):
                 s.setdefault(k, v)
             return s
         except Exception:
             pass
-    return {"chat_ids": [], "pending": {}, "history": [], "offset": 0, "mid_pending": {}, "mid_history": [], "under_history": [], "trade_sim": []}
+    return {"chat_ids": [], "pending": {}, "history": [], "offset": 0, "mid_pending": {}, "mid_history": [], "under_history": [], "trade_sim": [], "watch_history": []}
 
 
 state = load_state()
@@ -687,8 +691,12 @@ def make_signal(coin, candles, btc_candles, window_start, now_ms=None, ob_imb=No
     direction = "UP" if p_up >= 0.5 else "DOWN"
     conf = max(p_up, 1 - p_up)
     coin_env = os.environ.get(f"{coin}_MIN_CONFIDENCE")
-    threshold = float(coin_env) if coin_env else max(MIN_CONF_OVERRIDE or model.get("threshold", 0.55),
-                                                     MIN_CONF_FLOOR)
+    if coin_env:
+        threshold = float(coin_env)
+    elif coin in COIN_FLOORS and "MIN_CONF_FLOOR" not in os.environ:
+        threshold = COIN_FLOORS[coin]        # terbukti di data live; dipakai apa adanya
+    else:
+        threshold = max(MIN_CONF_OVERRIDE or model.get("threshold", 0.55), MIN_CONF_FLOOR)
     reason = ""
     if not model.get("enabled", True) and not FORCE_ALL:
         direction, reason = "SKIP", "nonaktif"
@@ -702,7 +710,8 @@ def make_signal(coin, candles, btc_candles, window_start, now_ms=None, ob_imb=No
         direction, reason = "SKIP", "jam funding"
     shown = calibrate("sig", conf)
     return {
-        "direction": direction, "confidence": round(conf, 4), "p_up": round(p_up, 4),
+        "direction": direction, "lean": "UP" if p_up >= 0.5 else "DOWN", "threshold": threshold,
+        "confidence": round(conf, 4), "p_up": round(p_up, 4),
         "shown": round(shown, 4), "max_buy": round(entry_limit(shown), 2), "price": closes[-1],
         "vol": vol, "reason": reason, "ob": None if ob_imb is None else round(ob_imb, 3),
         "features": {k: round(v, 3) for k, v in f.items()},
@@ -812,6 +821,10 @@ def coin_title(coin):
     return f"<b>{coin}</b>"
 
 
+def is_watch(s):
+    return bool(s) and s["direction"] == "SKIP" and s.get("reason") == "lemah" and s["confidence"] >= PANTAU_MIN
+
+
 def format_signals(window_start, signals, title="⏱ SINYAL 5 MENIT"):
     lines = [f"<b>{title}</b>", f"🕐 {fmt_window(window_start)}", ""]
     active = [(c, s) for c, s in signals.items() if s and s["direction"] != "SKIP"]
@@ -829,7 +842,16 @@ def format_signals(window_start, signals, title="⏱ SINYAL 5 MENIT"):
                 "",
             ]
     else:
-        lines += [SEP, "😴 <b>Tidak ada sinyal</b> — lewati jendela ini.", ""]
+        lines += [SEP, "😴 <b>Tidak ada sinyal utama</b> — lewati jendela ini.", ""]
+
+    watch = [(c, s) for c, s in signals.items() if is_watch(s)]
+    if watch:
+        lines += [SEP, "👀 <b>Pantau</b> <i>(belum cukup kuat — bukan rekomendasi masuk)</i>"]
+        for coin, s in watch:
+            lines.append(f"   {coin} — {WORD[s['lean']]} {fmt_pct(s['confidence'])}"
+                         f" (ambang {fmt_pct(s['threshold'])})")
+        lines.append("")
+    skipped = [(c, s) for c, s in skipped if not is_watch(s)]
 
     if skipped:
         lines += [SEP, "⚪ <b>Lewati</b>"]
@@ -884,6 +906,11 @@ def stats_text():
         for v in vers[-4:]:
             n, p_ = summ([r for r in hist if r.get("v", "lama") == v])
             out.append(f"  {v:<6} {p_:4.0f}%  (n={n})")
+    with lock:
+        wh = list(state["watch_history"])
+    if wh:
+        n, p_ = summ(wh)
+        out += ["", f"👀 Pantau ({fmt_pct(PANTAU_MIN)}–ambang): {p_:.0f}%  (n={n})"]
     out += ["", "Per keyakinan (semua koin):"]
     for lo, hi in [(0.50, 0.55), (0.55, 0.58), (0.58, 0.62), (0.62, 1.01)]:
         rows = [r for r in hist if lo <= r["confidence"] < hi]
@@ -969,7 +996,9 @@ def status_text():
         f"Hasil TWAP: {TWAP_SEC} dtk · Update ⏳: {', '.join(str(x) for x in MID_UPDATES)} dtk",
         f"Filter: gejolak {'≥' + str(SHOCK_RATIO) + '×' if SHOCK_RATIO else 'mati'} · "
         f"jam funding {'aktif' if FUNDING_SKIP else 'mati'}",
-        f"Ambang minimum sinyal awal: {fmt_pct(MIN_CONF_FLOOR)}",
+        "Ambang minimum sinyal utama: " + " · ".join(
+            f"{c} {fmt_pct(COIN_FLOORS.get(c, MIN_CONF_FLOOR))}" for c in COINS),
+        f"Pantau mulai: {fmt_pct(PANTAU_MIN)}",
         f"Kalibrasi live: {'aktif' if CALIBRATE else 'mati'} ({n_hist} sinyal, {n_mid} update tercatat)",
     ]
     return "\n".join(lines)
@@ -988,9 +1017,15 @@ def signal_round(window_start):
                 s["ask"] = world_quotes(m).get(s["direction"])
     with lock:
         state["pending"][str(window_start)] = {
-            c: dict({k: s.get(k) for k in ("direction", "confidence", "p_up", "max_buy", "ask")}, v=VERSION)
+            c: dict({k: s.get(k) for k in ("direction", "confidence", "p_up", "max_buy", "ask")}, v=VERSION,
+                    tier="utama")
             for c, s in signals.items() if s and s["direction"] != "SKIP"
         }
+        state["pending"][str(window_start)].update({
+            c: {"direction": s["lean"], "confidence": s["confidence"], "p_up": s["p_up"], "v": VERSION,
+                "tier": "pantau"}
+            for c, s in signals.items() if is_watch(s)
+        })
         save_state()
     log("Sinyal " + fmt_window(window_start) + ": " + ", ".join(
         f"{c}={s['direction']}({s['confidence']:.3f})" if s else f"{c}=ERR"
@@ -1155,12 +1190,17 @@ def evaluate_round(window_start):
             outcomes[coin] = (o, c, "UP" if c >= o else "DOWN")
         except Exception as e:
             log(f"Evaluasi {coin} gagal: {e}")
-    results = []
+    results, watch = [], []
     for coin, sig in pending.items():
         if coin in outcomes:
             o, c, outcome = outcomes[coin]
-            results.append((coin, sig, o, c, outcome, outcome == sig["direction"]))
+            row = (coin, sig, o, c, outcome, outcome == sig["direction"])
+            (watch if sig.get("tier") == "pantau" else results).append(row)
     with lock:
+        for coin, sig, o, c, outcome, win in watch:
+            state["watch_history"].append({"window": window_start, "coin": coin,
+                                           "confidence": sig["confidence"], "win": win, "v": VERSION})
+        state["watch_history"] = state["watch_history"][-5000:]
         for coin, sig, o, c, outcome, win in results:
             ask = sig.get("ask")
             if ask is not None and sig.get("max_buy") is not None and ask <= sig["max_buy"]:
@@ -1212,7 +1252,7 @@ def evaluate_round(window_start):
                     store.pop(k2, None)
         save_state()
         rebuild_calibration()
-    if results and SEND_RESULTS:
+    if (results or watch) and SEND_RESULTS:
         wins = sum(1 for r in results if r[5])
         lines = ["<b>📋 HASIL</b>", f"🕐 {fmt_window(window_start)}", ""]
         for coin, sig, o, c, outcome, win in results:
@@ -1221,7 +1261,13 @@ def evaluate_round(window_start):
                 f"   Sinyal {WORD[sig['direction']]} → hasil {WORD[outcome]} ({fmt_change((c - o) / o)})",
                 "",
             ]
-        lines.append(f"<i>Jendela ini: {wins} dari {len(results)} benar · /stats untuk akurasi total</i>")
+        if watch:
+            lines.append("👀 Pantau: " + " · ".join(f"{c} {'✅' if w else '❌'}" for c, _, _, _, _, w in watch))
+            lines.append("")
+        if results:
+            lines.append(f"<i>Sinyal utama: {wins} dari {len(results)} benar · /stats untuk akurasi total</i>")
+        else:
+            lines.append("<i>Tidak ada sinyal utama di jendela ini · /stats untuk akurasi total</i>")
         broadcast("\n".join(lines))
 
 
@@ -1235,6 +1281,7 @@ HELP = (
     "<b>⏱ Sinyal</b> — ±" + str(LEAD_SECONDS) + " detik sebelum tiap jendela\n"
     "🟢 NAIK → beli Up\n"
     "🔴 TURUN → beli Down\n"
+    "👀 Pantau → arah bacaan bot, belum cukup kuat (bukan rekomendasi)\n"
     "⚪ Lewati → jangan masuk\n\n"
     "<b>👉 Masuk jika ≤ 55%</b>\n"
     "Masuk hanya jika persentase di Phantom 55% atau lebih kecil.\n\n"
