@@ -122,7 +122,7 @@ UNDERDOG_MAX = env_float("UNDERDOG_MAX", "0.45")       #   UNDERDOG_MIN dan UNDE
 TARGET_PP = env_float("TARGET_PP", "0.10")             # target jual: +10 poin persen dari harga wajar
 OB_WEIGHT = env_float("OB_WEIGHT", "0")                 # bobot order book (0 = mati)
 SKIP_LOW_VOL = os.environ.get("SKIP_LOW_VOL", "0") == "1"
-MID_UPDATES = [int(x) for x in os.environ.get("MID_UPDATES", "120,210").replace(" ", "").split(",") if x]
+MID_UPDATES = [int(x) for x in os.environ.get("MID_UPDATES", "60,180").replace(" ", "").split(",") if x]
 
 TWAP_SEC = int(env_float("TWAP_SEC", "60"))            # hasil market = rata-rata harga 60 dtk (Chainlink TWAP)
 SHOCK_RATIO = env_float("SHOCK_RATIO", "3.0")           # SKIP sinyal awal bila gejolak 3 menit > 3× normal (0 = mati)
@@ -130,7 +130,7 @@ FUNDING_SKIP = os.environ.get("FUNDING_SKIP", "1") == "1"
 CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"     # koreksi peluang dari hasil nyata
 WORLD_API_KEY = os.environ.get("WORLD_API_KEY", "").strip()
 WORLD_API = os.environ.get("WORLD_API", "https://api.world.xyz").rstrip("/")
-VERSION = "v7.2"
+VERSION = "v7.3"
 
 COINS = {c: c + "USDT" for c in
          os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE,ZEC").replace(" ", "").upper().split(",") if c}
@@ -1285,7 +1285,7 @@ HELP = (
     "⚪ Lewati → jangan masuk\n\n"
     "<b>👉 Masuk jika ≤ 55%</b>\n"
     "Masuk hanya jika persentase di Phantom 55% atau lebih kecil.\n\n"
-    "<b>⏳ Update</b> — 2× per jendela (sisa 3:00 dan 1:30)\n"
+    "<b>⏳ Update</b> — 2× per jendela (sisa 4:00 dan 2:00)\n"
     "Harga sekarang vs batas, dan peluang wajar tiap sisi.\n\n"
     "<b>⭐</b> — harga di Phantom sedang di bawah batas masuk (butuh WORLD_API_KEY)\n\n"
     "<b>🎯 Sisi murah</b>\n"
