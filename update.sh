@@ -9,6 +9,11 @@ cd /root/bot
 # Cegah dua update berjalan bersamaan
 exec 9>/tmp/bot-update.lock
 flock -n 9 || { echo "Update lain sedang berjalan, dilewati."; exit 0; }
+
+# Penjaga SSH: nyalakan lagi bila mati, supaya server selalu bisa dimasuki
+if ! ss -tln 2>/dev/null | grep -q ':22 '; then
+  systemctl enable --now ssh >/dev/null 2>&1 && echo "$(date '+%F %T') 🔧 SSH mati, dinyalakan kembali."
+fi
 REPO="diannovpamungkas/bot-sinyal"
 API="https://api.github.com/repos/$REPO"
 MODE="${1:-full}"
