@@ -1064,7 +1064,7 @@ def mid_snapshot(coin, window_start, now_ms, spot, btc, perp, market=None):
     # Price to Beat
     ptb, src = None, "perkiraan"
     if market:
-        ptb = world_open_price(market, price)
+        ptb = None  # pakai harga batas Binance
         if ptb:
             src = "resmi"
     if ptb is None and sec and TWAP_SEC > 0:
