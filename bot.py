@@ -132,7 +132,7 @@ FUNDING_SKIP = os.environ.get("FUNDING_SKIP", "1") == "1"
 CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"     # koreksi peluang dari hasil nyata
 WORLD_API_KEY = os.environ.get("WORLD_API_KEY", "").strip()
 WORLD_API = os.environ.get("WORLD_API", "https://api.world.xyz").rstrip("/")
-VERSION = "v7.5"
+VERSION = "v7.6"
 
 COINS = {c: c + "USDT" for c in
          os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE,ZEC").replace(" ", "").upper().split(",") if c}
@@ -144,6 +144,14 @@ WIB = timezone(timedelta(hours=7))
 STATE_FILE = os.path.join(BASE_DIR, "state.json")
 WEIGHTS_FILE = os.path.join(BASE_DIR, "weights.json")
 DATA_DB = os.path.join(BASE_DIR, "data.db")             # rekaman harga Phantom & hasil resmi World
+# 💎 Sinyal nilai: peluang gabungan bot + harga Phantom, hanya di update sisa 2:00.
+# Bobot dilatih dari pesan 18–21 Des 2026, diuji di 22–25 Des 2026.
+VALUE_OFF = int(env_float("VALUE_OFF", "180"))
+VALUE_EDGE = env_float("VALUE_EDGE", "0.04")            # selisih minimum peluang − harga Phantom
+VALUE_W_BOT, VALUE_W_MKT = 0.25, 0.80
+VALUE_DELAY = env_float("VALUE_DELAY", "8")             # cek ulang harga N detik setelah pesan terkirim
+MAIN_ENTRY = os.environ.get("MAIN_ENTRY", "0") == "1"   # 1 = tampilkan lagi anjuran masuk di sinyal awal
+SHOW_UNDERDOG = os.environ.get("SHOW_UNDERDOG", "0") == "1"
 WORLD_GAP = env_float("WORLD_GAP", "0.35")              # jeda minimum antar permintaan ke World (detik)
 BINANCE_HOSTS = [
     "https://data-api.binance.vision",
@@ -781,6 +789,22 @@ def official_text():
                     f"  simulasi $1/posisi: {pnl:+.2f}$"]
     else:
         out.append("  belum ada")
+    out += ["", f"💎 Sinyal nilai (sisa {(WINDOW - VALUE_OFF) // 60}:{(WINDOW - VALUE_OFF) % 60:02d}):"]
+    for kind, label in (("nilai", "saat terdeteksi"), ("nilai2", f"±{VALUE_DELAY:.0f} dtk setelah pesan")):
+        if kind == "nilai":     # dihitung dari semua update yang terekam, termasuk sebelum v7.6
+            hit = [(value_pick(r[6], {"UP": r[4], "DOWN": r[5]}), r[7]) for r in rows
+                   if r[0] == f"u{VALUE_OFF}" and r[6] is not None]
+            z = [(h[2], h[0] == res, h[3]) for h, res in hit if h]
+        else:
+            z = [((r[4] if r[1] == "UP" else r[5]), r[1] == r[7], r[3]) for r in rows if r[0] == kind]
+        ok = [(a, w) for a, w, lim in z if a and lim and a <= lim + 1e-9]
+        out.append(f"  {label}:")
+        if ok:
+            pnl = sum(1 / a - 1 if w else -1 for a, w in ok)
+            out += [f"   bisa dibeli {len(ok)}/{len(z)} · menang {100 * sum(w for _, w in ok) / len(ok):.0f}%",
+                    f"   harga rata2 {100 * sum(a for a, _ in ok) / len(ok):.0f}% · $1/posisi {pnl:+.2f}$"]
+        else:
+            out.append(f"   belum ada yang bisa dibeli ({len(z)} sinyal)")
     out += ["", "Siapa lebih tepat? (galat, kecil=baik)", "Saat       bot    Phantom   n"]
     kinds = [("awal", "awal")] + [(f"u{x}", f"sisa {(WINDOW - x) // 60}:{(WINDOW - x) % 60:02d}") for x in MID_UPDATES]
     for kind, label in kinds:
@@ -792,6 +816,34 @@ def official_text():
             out.append(f"{label:<10}{eb:.3f}  {em:.3f}  {len(z):>6}")
     out += ["</pre>", "<i>Simulasi belum memotong fee/slippage. Tunggu ratusan sinyal sebelum menyimpulkan.</i>"]
     return "\n".join(out)
+
+
+def mix_up(p_up, quotes):
+    """Peluang Up gabungan bot + harga Phantom; None bila harga tidak lengkap/janggal."""
+    up, down = quotes.get("UP"), quotes.get("DOWN")
+    if not up or not down or not 0.98 <= up + down <= 1.08:
+        return None
+    lg = lambda p: math.log(clip(p, 0.01, 0.99) / (1 - clip(p, 0.01, 0.99)))
+    return 1 / (1 + math.exp(-(VALUE_W_BOT * lg(p_up) + VALUE_W_MKT * lg((up + 1 - down) / 2))))
+
+
+def value_pick(p_up, quotes):
+    """(sisi, peluang, harga, batas) bila harga Phantom cukup di bawah peluang gabungan; selain itu None."""
+    m = mix_up(p_up, quotes)
+    if m is None:
+        return None
+    edge, side, p = max((m - quotes["UP"], "UP", m), (1 - m - quotes["DOWN"], "DOWN", 1 - m))
+    ask = quotes[side]
+    if edge < VALUE_EDGE or not 0.10 <= ask <= 0.90:
+        return None
+    return side, p, ask, p - VALUE_EDGE
+
+
+def recheck_value(window_start, picks):
+    """Harga yang masih bisa dibeli beberapa detik setelah pesan 💎 terkirim (ukuran yang jujur)."""
+    for coin, market, p_up, (side, p, _, lim) in picks:
+        record_quote(window_start, coin, "nilai2", market, world_quotes(market), p_up=p_up,
+                     conf=p, side=side, tier="nilai", lim=lim)
 
 
 def market_tag(ask, limit):
@@ -992,7 +1044,8 @@ def format_signals(window_start, signals, title="⏱ SINYAL 5 MENIT"):
                 f"{ICON[d]} {coin_title(coin)} · <b>{WORD[d]}</b>",
                 f"Keyakinan bot: {fmt_pct(s.get('shown', s['confidence']))}",
                 f"👉 Masuk <b>{SIDE[d]}</b> jika di Phantom <b>≤ {fmt_pct(s['max_buy'])}</b>"
-                + market_tag(s.get("ask"), s["max_buy"]),
+                + market_tag(s.get("ask"), s["max_buy"]) if MAIN_ENTRY else
+                "ℹ️ <i>Info arah saja — belum terbukti untung, tunggu 💎</i>",
                 "",
             ]
     else:
@@ -1164,14 +1217,13 @@ def status_text():
 
 def signal_round(window_start):
     signals = compute_all(window_start)
-    quotes_now = {}
-    stop_at = time.time() + 8          # World lambat/membatasi? kirim sinyal tanpa menunggu harga
-    for c, s in signals.items():
-        if s and s["direction"] != "SKIP" and time.time() < stop_at:
-            m = world_market(c, window_start)
-            if m:
-                quotes_now[c] = world_quotes(m)
-                s["ask"] = quotes_now[c].get(s["direction"])
+    if MAIN_ENTRY:
+        stop_at = time.time() + 8      # World lambat/membatasi? kirim sinyal tanpa menunggu harga
+        for c, s in signals.items():
+            if s and s["direction"] != "SKIP" and time.time() < stop_at:
+                m = world_market(c, window_start)
+                if m:
+                    s["ask"] = world_quotes(m).get(s["direction"])
     with lock:
         state["pending"][str(window_start)] = {
             c: dict({k: s.get(k) for k in ("direction", "confidence", "p_up", "max_buy", "ask")}, v=VERSION,
@@ -1189,16 +1241,16 @@ def signal_round(window_start):
         for c, s in signals.items()))
     broadcast(format_signals(window_start, signals))
     if WORLD_API_KEY:
-        threading.Thread(target=record_signals, args=(window_start, signals, quotes_now), daemon=True).start()
+        later(window_start + 5, record_signals, window_start, signals)
 
 
-def record_signals(window_start, signals, quotes_now):
-    """Rekam harga Phantom semua koin saat sinyal; sesudah pesan terkirim, jadi tidak menunda sinyal."""
+def record_signals(window_start, signals):
+    """Rekam harga Phantom semua koin sesaat setelah jendela buka (sebelumnya market belum punya harga)."""
     for c, s in signals.items():
         m = world_market(c, window_start) if s else None
         if not m:
             continue
-        q = quotes_now.get(c) or world_quotes(m)
+        q = world_quotes(m)
         strong = s["direction"] != "SKIP"
         record_quote(window_start, c, "awal", m, q, p_up=s["p_up"], conf=s["confidence"],
                      side=s["direction"] if strong else s.get("lean"),
@@ -1278,7 +1330,7 @@ def mid_update(window_start, off_plan=0):
             data[coin] = fetch_klines(sym, limit=HISTORY)
         except Exception as e:
             log(f"update {coin}: {e}")
-    lines, record = [], {}
+    lines, record, picks = [], {}, []
     for coin, sym in COINS.items():
         if coin not in data:
             continue
@@ -1290,7 +1342,7 @@ def mid_update(window_start, off_plan=0):
                 perp = None
         market = world_market(coin, window_start)
         try:
-            snap = mid_snapshot(coin, window_start, now_ms, data[coin], data.get("BTC"), perp, market)
+            snap = mid_snapshot(coin, window_start, int(time.time() * 1000), data[coin], data.get("BTC"), perp, market)
         except Exception as e:
             log(f"update {coin}: {e}")
             continue
@@ -1308,10 +1360,19 @@ def mid_update(window_start, off_plan=0):
         lim = entry_limit(p)
         record_quote(window_start, coin, f"u{off_plan}", market, quotes, price=price, ptb=ptb, p_up=p_up,
                      conf=p, side=side, lim=lim)
+        pick = value_pick(p_up, quotes) if off_plan == VALUE_OFF else None
+        if pick:
+            picks.append((coin, market, p_up, pick))
+            record_quote(window_start, coin, "nilai", market, quotes, price=price, ptb=ptb, p_up=p_up,
+                         conf=pick[1], side=pick[0], tier="nilai", lim=pick[3])
+        # angka yang ditampilkan: gabungan bot + Phantom (lebih tepat daripada masing-masing)
+        m = mix_up(p_up, quotes)
+        sside, sp = (side, p) if m is None else (("UP", m) if m >= 0.5 else ("DOWN", 1 - m))
+        ask = quotes.get(sside)
         block = [
             f"<b>{coin}</b> {fmt_price(price)} ({fmt_change(price / ptb - 1)}){mark}",
-            f"{ICON[side]} {SIDE[side]} {fmt_pct(p)} · masuk <b>≤{fmt_pct(lim)}</b>"
-            + market_tag(quotes.get(side), lim),
+            f"{ICON[sside]} {SIDE[sside]} {fmt_pct(sp)}" + (f" · Phantom {fmt_pct(ask)}" if ask else "")
+            + (" · 💎" if pick else ""),
         ]
         if quotes:
             record[coin + ":q"] = {"side": side, "p": round(p, 4), "lim": round(lim, 4), "ask": quotes.get(side),
@@ -1321,9 +1382,10 @@ def mid_update(window_start, off_plan=0):
             target = min(0.95, pu + TARGET_PP)
             t = touch_prob(price, ptb, vol, left, under == "UP", target, known_avg=snap["known"])
             ulim = entry_limit(pu)
-            block.append(f"🎯 {SIDE[under]} {fmt_pct(pu)} · masuk <b>≤{fmt_pct(ulim)}</b>"
-                         + market_tag(quotes.get(under), ulim)
-                         + f" · naik ke {fmt_pct(target)}: {fmt_pct(t)}")
+            if SHOW_UNDERDOG:
+                block.append(f"🎯 {SIDE[under]} {fmt_pct(pu)} · masuk <b>≤{fmt_pct(ulim)}</b>"
+                             + market_tag(quotes.get(under), ulim)
+                             + f" · naik ke {fmt_pct(target)}: {fmt_pct(t)}")
             record[coin + ":t"] = [round(pu, 4), round(target, 4), round(t, 4), under]
         block.append("")
         lines += block
@@ -1336,9 +1398,20 @@ def mid_update(window_start, off_plan=0):
     left = window_start + WINDOW - now_ms / 1000
     a = datetime.fromtimestamp(window_start, WIB)
     span = f"{a:%H:%M}–{a + timedelta(seconds=WINDOW):%H:%M}"
+    if picks:
+        picks.sort(key=lambda x: -(x[3][1] - x[3][2]))      # selisih terbesar di atas
+        msg = [f"<b>💎 SINYAL NILAI · {span}</b> <i>(uji coba)</i>", ""]
+        for coin, _, _, (vs, vp, vask, vlim) in picks:
+            msg += [f"{ICON[vs]} {coin_title(coin)} · <b>{SIDE[vs]}</b>",
+                    f"Peluang {fmt_pct(vp)} · Phantom {fmt_pct(vask)}",
+                    f"👉 Hanya jika harga masih <b>≤ {fmt_pct(vlim)}</b>", ""]
+        msg.append("<i>Harga cepat berubah; lewat batas = lewati. Koin sering bergerak searah, "
+                   "pilih satu (teratas). Hasil nyata: /resmi</i>")
+        broadcast("\n".join(msg))
+        later(time.time() + VALUE_DELAY, recheck_value, window_start, picks)
     head = [f"<b>⏳ UPDATE · sisa {int(left)//60}:{int(left)%60:02d} · {span}</b>", ""]
-    foot = ["<i>(%) = perubahan dari batas · 🎯 = sisi murah · ✅/⚠️ = sinyal awal searah/berbalik"
-            + (" · ⭐ = harga Phantom di bawah batas masuk" if WORLD_API_KEY else "") + "</i>"]
+    foot = ["<i>(%) = perubahan dari batas · ✅/⚠️ = sinyal awal searah/berbalik"
+            + (" · 💎 = sinyal nilai" if WORLD_API_KEY else "") + "</i>"]
     broadcast("\n".join(head + lines + foot))
 
 
@@ -1457,18 +1530,15 @@ HELP = (
     "<b>🤖 Bot Sinyal 5 Menit v7</b>\n"
     + " · ".join(COINS) + "\n\n"
     "<b>⏱ Sinyal</b> — ±" + str(LEAD_SECONDS) + " detik sebelum tiap jendela\n"
-    "🟢 NAIK → beli Up\n"
-    "🔴 TURUN → beli Down\n"
-    "👀 Pantau → arah bacaan bot, belum cukup kuat (bukan rekomendasi)\n"
-    "⚪ Lewati → jangan masuk\n\n"
-    "<b>👉 Masuk jika ≤ 55%</b>\n"
-    "Masuk hanya jika persentase di Phantom 55% atau lebih kecil.\n\n"
+    "🟢 NAIK → condong Up\n"
+    "🔴 TURUN → condong Down\n"
+    "👀 Pantau · ⚪ Lewati → sinyal lemah\n"
+    "<i>Sinyal awal hanya info arah: di data 18–25 Des belum menguntungkan.</i>\n\n"
     "<b>⏳ Update</b> — 2× per jendela (sisa 4:00 dan 2:00)\n"
-    "Harga sekarang vs batas, dan peluang wajar tiap sisi.\n\n"
-    "<b>⭐</b> — harga di Phantom sedang di bawah batas masuk (butuh WORLD_API_KEY)\n\n"
-    "<b>🎯 Sisi murah</b>\n"
-    "Persentase kecil yang masih punya peluang. Tahan sampai akhir (🏁), "
-    "atau jual di Phantom saat persentasenya naik ke target (📈).\n\n"
+    "Peluang gabungan bot + harga Phantom.\n\n"
+    "<b>💎 Sinyal nilai</b> <i>(uji coba)</i> — sisa 2:00\n"
+    "Muncul hanya saat harga Phantom jelas lebih murah dari peluangnya. "
+    "Masuk hanya jika harganya masih di bawah batas.\n\n"
     "<b>Perintah</b>\n"
     "/now — bacaan sekarang\n"
     "/stats — akurasi (dinilai dari Binance)\n"
