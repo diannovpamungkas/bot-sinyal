@@ -55,6 +55,7 @@ Jalankan:  python3 bot.py   |   python3 bot.py --dry-run
 Ini alat bantu, bukan jaminan untung. Lihat /stats sebelum memakai uang.
 """
 
+import hashlib
 import json
 import re
 import math
@@ -130,7 +131,7 @@ FUNDING_SKIP = os.environ.get("FUNDING_SKIP", "1") == "1"
 CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"     # koreksi peluang dari hasil nyata
 WORLD_API_KEY = os.environ.get("WORLD_API_KEY", "").strip()
 WORLD_API = os.environ.get("WORLD_API", "https://api.world.xyz").rstrip("/")
-VERSION = "v7.3"
+VERSION = "v7.4"
 
 COINS = {c: c + "USDT" for c in
          os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE,ZEC").replace(" ", "").upper().split(",") if c}
@@ -1402,6 +1403,28 @@ def schedule_loop():
         later(ws + WINDOW + 8, evaluate_round, ws)
 
 
+def announce_update():
+    """Kabari pelanggan sekali bila kode bot berubah atau model selesai dilatih."""
+    with open(os.path.abspath(__file__), "rb") as fh:
+        code = hashlib.sha256(fh.read()).hexdigest()
+    with lock:
+        new_code = state.get("seen_code") != code
+        new_model = bool(TRAINED_AT) and state.get("seen_model") != TRAINED_AT
+    if not (new_code or new_model):
+        return
+    lines = []
+    if new_code:
+        lines.append(f"🔄 <b>Bot diperbarui</b> — versi {VERSION} sudah berjalan.")
+    if new_model:
+        lines.append(f"✅ <b>Pelatihan selesai</b> — model {TRAINED_AT} WIB sudah dipakai.")
+    elif TRAINED_AT:
+        lines.append(f"Model tetap: {TRAINED_AT} WIB.")
+    broadcast("\n".join(lines))
+    with lock:
+        state["seen_code"], state["seen_model"] = code, TRAINED_AT
+        save_state()
+
+
 def main():
     if "--dry-run" in sys.argv:
         nb = (int(time.time()) // WINDOW + 1) * WINDOW
@@ -1425,6 +1448,7 @@ def main():
             if cid not in state["chat_ids"]:
                 state["chat_ids"].append(cid)
         save_state()
+    announce_update()
     threading.Thread(target=poll_loop, daemon=True).start()
     schedule_loop()
 
