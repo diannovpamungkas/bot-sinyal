@@ -60,6 +60,7 @@ import json
 import re
 import math
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -131,7 +132,7 @@ FUNDING_SKIP = os.environ.get("FUNDING_SKIP", "1") == "1"
 CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"     # koreksi peluang dari hasil nyata
 WORLD_API_KEY = os.environ.get("WORLD_API_KEY", "").strip()
 WORLD_API = os.environ.get("WORLD_API", "https://api.world.xyz").rstrip("/")
-VERSION = "v7.4"
+VERSION = "v7.5"
 
 COINS = {c: c + "USDT" for c in
          os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE,ZEC").replace(" ", "").upper().split(",") if c}
@@ -142,6 +143,8 @@ WINDOW = 300
 WIB = timezone(timedelta(hours=7))
 STATE_FILE = os.path.join(BASE_DIR, "state.json")
 WEIGHTS_FILE = os.path.join(BASE_DIR, "weights.json")
+DATA_DB = os.path.join(BASE_DIR, "data.db")             # rekaman harga Phantom & hasil resmi World
+WORLD_GAP = env_float("WORLD_GAP", "0.35")              # jeda minimum antar permintaan ke World (detik)
 BINANCE_HOSTS = [
     "https://data-api.binance.vision",
     "https://api.binance.com",
@@ -521,15 +524,34 @@ def calibrate(kind, conf):
 # World (penyedia market di Phantom) — aktif bila WORLD_API_KEY diisi
 # ---------------------------------------------------------------------------
 
-WORLD = {"ok": None, "err": "", "cache": {}}
+WORLD = {"ok": None, "err": "", "cache": {}, "miss": {}}
+_world_lock = threading.Lock()
+_world_next = [0.0]
 
 
-def world_get(path, params=None):
+def world_get(path, params=None, tries=3):
+    """GET ke World dengan jeda antar permintaan; bila kena 429 menunggu lalu mencoba lagi."""
     url = WORLD_API + path + ("?" + urllib.parse.urlencode(params) if params else "")
-    req = urllib.request.Request(url, headers={"x-api-key": WORLD_API_KEY, "Accept": "application/json",
-                                               "User-Agent": "signal-bot/7"})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return json.loads(r.read().decode("utf-8"))
+    for attempt in range(tries):
+        with _world_lock:
+            slot = max(time.time(), _world_next[0])
+            _world_next[0] = slot + WORLD_GAP
+        time.sleep(max(0, slot - time.time()))
+        req = urllib.request.Request(url, headers={"x-api-key": WORLD_API_KEY, "Accept": "application/json",
+                                                   "User-Agent": "signal-bot/7"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt == tries - 1:
+                raise
+            try:
+                wait = float(e.headers.get("Retry-After") or 0)
+            except ValueError:
+                wait = 0
+            wait = min(5.0, max(wait, 1.0 * (attempt + 1)))
+            with _world_lock:
+                _world_next[0] = max(_world_next[0], time.time() + wait)
 
 
 def _num(x):
@@ -570,34 +592,40 @@ def world_market(coin, window_start):
     """Market 5 menit World untuk koin & jendela ini (atau None)."""
     if not WORLD_API_KEY:
         return None
-    key = f"{coin}:{window_start}"
-    hit = WORLD["cache"].get(key)
-    if hit and time.time() - hit[0] < (300 if hit[1] else 45):
-        return hit[1]
+    cache, key = WORLD["cache"], (coin, window_start)
+    if key in cache:
+        return cache[key][1]
+    if time.time() - WORLD["miss"].get(key, 0) < 45:
+        return None
     series_t = f"WX{coin}5M"
-    found = None
+    # Jendela berikutnya biasanya masih "initialized"; yang sedang berjalan "active".
+    order = ("initialized", "active") if window_start > time.time() else ("active", "initialized")
     try:
-        for status in ("active", "initialized"):
+        for status in order:
             data = world_get("/api/v1/events", {"seriesTicker": series_t, "status": status,
-                                                "withNestedMarkets": "true", "limit": 20})
+                                                "withNestedMarkets": "true", "limit": 20,
+                                                "sortOrder": "asc"})
             for d in _walk(data):
                 t = d.get("ticker")
                 if isinstance(t, str) and t.startswith(series_t + "-") and t.count("-") >= 2:
                     ot = _secs(d.get("openTime"))
-                    if ot is not None and abs(ot - window_start) < 30:
-                        found = d
-                        break
-            if found:
+                    if ot is not None:
+                        # simpan semua jendela yang ikut terkirim, supaya tidak perlu bertanya lagi
+                        cache[(coin, int(round(ot / WINDOW)) * WINDOW)] = (time.time(), d)
+            if key in cache:
                 break
+        found = key in cache
         WORLD.update(ok=True, err="" if found else f"market {series_t} untuk jendela ini belum ditemukan")
+        if not found:
+            WORLD["miss"][key] = time.time()
     except Exception as e:
         WORLD.update(ok=False, err=str(e)[:120])
+        WORLD["miss"][key] = time.time()
         log(f"World API: {e}")
-    WORLD["cache"][key] = (time.time(), found)
-    if len(WORLD["cache"]) > 200:
-        for k in sorted(WORLD["cache"], key=lambda k: WORLD["cache"][k][0])[:100]:
-            WORLD["cache"].pop(k, None)
-    return found
+    for store in (cache, WORLD["miss"]):
+        for k in [k for k in list(store) if k[1] < time.time() - 3600]:
+            store.pop(k, None)
+    return cache[key][1] if key in cache else None
 
 
 def world_open_price(market, ref_price):
@@ -622,23 +650,148 @@ def world_quotes(market):
     """Harga beli (ask) Up & Down di market, 0..1."""
     t = market.get("ticker")
     up = down = None
+    bids = {}
     try:
         ob = world_get(f"/api/v1/market/{urllib.parse.quote(t)}/orderbook")
         yes, no = ob.get("yes") or {}, ob.get("no") or {}
         up, down = _prob(yes.get("ask")), _prob(no.get("ask"))
+        bids = {"UP_BID": _prob(yes.get("bid")), "DOWN_BID": _prob(no.get("bid"))}
         if down is None and _prob(yes.get("bid")) is not None:
             down = 1 - _prob(yes.get("bid"))
         if up is None and _prob(no.get("bid")) is not None:
             up = 1 - _prob(no.get("bid"))
-        WORLD.update(ok=True)
+        WORLD.update(ok=True, err="")
     except Exception as e:
         WORLD.update(ok=False, err=str(e)[:120])
         log(f"World orderbook {t}: {e}")
-    if up is None:
-        up = _prob(market.get("yesAsk"))
-    if down is None:
-        down = _prob(market.get("noAsk"))
-    return {"UP": up, "DOWN": down}
+    # Tanpa harga langsung = tanpa harga (yesAsk/noAsk di daftar event bisa sudah basi).
+    return {"UP": up, "DOWN": down, **bids}
+
+
+# ---------------------------------------------------------------------------
+# Perekam data: harga Phantom, bacaan bot, dan hasil resmi World
+# ---------------------------------------------------------------------------
+
+def db():
+    con = sqlite3.connect(DATA_DB, timeout=30)
+    con.execute("""CREATE TABLE IF NOT EXISTS quotes(
+        window INTEGER, coin TEXT, kind TEXT, ts REAL, up_ask REAL, down_ask REAL, up_bid REAL, down_bid REAL,
+        price REAL, ptb REAL, p_up REAL, conf REAL, side TEXT, tier TEXT, lim REAL, version TEXT,
+        PRIMARY KEY(window, coin, kind))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS official(
+        window INTEGER, coin TEXT, ticker TEXT, open REAL, close REAL, outcome TEXT, raw_result TEXT,
+        status TEXT, binance TEXT, tries INTEGER DEFAULT 0, PRIMARY KEY(window, coin))""")
+    return con
+
+
+def db_run(fn):
+    """Jalankan fn(koneksi); perekaman tidak boleh mengganggu sinyal, jadi galat cukup dicatat."""
+    try:
+        con = db()
+        try:
+            with con:
+                return fn(con)
+        finally:
+            con.close()
+    except Exception as e:
+        log(f"Perekam data: {e}")
+        return None
+
+
+def record_quote(window_start, coin, kind, market, quotes, price=None, ptb=None, p_up=None,
+                 conf=None, side=None, tier=None, lim=None):
+    if not market:
+        return
+    row = (window_start, coin, kind, time.time(), quotes.get("UP"), quotes.get("DOWN"), quotes.get("UP_BID"),
+           quotes.get("DOWN_BID"), price, ptb, p_up, conf, side, tier, lim, VERSION)
+
+    def run(con):
+        con.execute("INSERT OR IGNORE INTO official(window, coin, ticker) VALUES(?,?,?)",
+                    (window_start, coin, market.get("ticker")))
+        con.execute("INSERT OR REPLACE INTO quotes VALUES(" + ",".join("?" * 16) + ")", row)
+    db_run(run)
+
+
+def official_result(m):
+    """(open, close, 'UP'/'DOWN'/None) dari market World yang sudah selesai."""
+    meta = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
+    o, c = _num(meta.get("open_price")), _num(meta.get("close_price"))
+    o, c = (o / 1e11 if o else None), (c / 1e11 if c else None)
+    if m.get("status") not in ("determined", "finalized"):
+        return o, c, None
+    res = str(m.get("result") or "").strip().lower()
+    if res in ("yes", "no"):
+        return o, c, "UP" if res == "yes" else "DOWN"
+    if o and c:
+        return o, c, "UP" if c >= o else "DOWN"
+    return o, c, None
+
+
+def settle_official():
+    """Ambil hasil resmi untuk jendela yang sudah tutup tetapi belum punya hasil."""
+    now = time.time()
+    rows = db_run(lambda con: con.execute(
+        "SELECT window, coin, ticker FROM official WHERE outcome IS NULL AND window < ? AND window > ? "
+        "AND tries < 20 ORDER BY tries, window DESC LIMIT 12",
+        (now - WINDOW - 45, now - 2 * 86400)).fetchall()) or []
+    for w, coin, ticker in rows:
+        try:
+            m = world_get(f"/api/v1/market/{urllib.parse.quote(ticker)}")
+            m = next((d for d in _walk(m) if d.get("ticker") == ticker), {})
+            o, c, out = official_result(m)
+        except Exception as e:
+            log(f"Hasil resmi {ticker}: {e}")
+            if getattr(e, "code", None) == 429:
+                return          # coba lagi di jendela berikutnya
+            m, o, c, out = {}, None, None, None
+        db_run(lambda con: con.execute(
+            "UPDATE official SET open=?, close=?, outcome=?, raw_result=?, status=?, tries=tries+1 "
+            "WHERE window=? AND coin=?", (o, c, out, str(m.get("result")), m.get("status"), w, coin)))
+
+
+def official_text():
+    """Ringkasan /resmi: dinilai dengan hasil resmi World, bukan Binance."""
+    rows = db_run(lambda con: con.execute(
+        "SELECT q.kind, q.side, q.tier, q.lim, q.up_ask, q.down_ask, q.p_up, o.outcome, o.binance "
+        "FROM quotes q JOIN official o USING(window, coin) WHERE o.outcome IS NOT NULL").fetchall()) or []
+    n_all = (db_run(lambda con: con.execute(
+        "SELECT COUNT(*), SUM(outcome IS NOT NULL), MIN(window) FROM official").fetchone()) or (0, 0, None))
+    out = ["<b>🏛 HASIL RESMI PHANTOM/WORLD</b>", "",
+           f"Terekam: {n_all[0]} market · hasil resmi: {n_all[1] or 0}"]
+    if n_all[2]:
+        out.append(f"Sejak: {datetime.fromtimestamp(n_all[2], WIB):%d %b %Y %H:%M} WIB")
+    if not rows:
+        return "\n".join(out + ["", "Belum ada hasil resmi. Tunggu beberapa jendela."])
+    same = db_run(lambda con: con.execute(
+        "SELECT COUNT(*), SUM(outcome = binance) FROM official "
+        "WHERE outcome IS NOT NULL AND binance IS NOT NULL").fetchone())
+    if same and same[0]:
+        out.append(f"Penilaian Binance cocok: {100 * same[1] / same[0]:.1f}% (n={same[0]})")
+    out += ["", "<pre>", "Sinyal utama:"]
+    sig = [r for r in rows if r[0] == "awal" and r[2] == "utama"]
+    if sig:
+        out.append(f"  benar {100 * sum(r[1] == r[7] for r in sig) / len(sig):.0f}%  (n={len(sig)})")
+        buy = [(r[4] if r[1] == "UP" else r[5], r[1] == r[7], r[3]) for r in sig]
+        buy = [(a, w) for a, w, lim in buy if a and lim and a <= lim]
+        if buy:
+            pnl = sum(1 / a - 1 if w else -1 for a, w in buy)
+            out += [f"  masuk di bawah batas: {len(buy)}",
+                    f"  menang {100 * sum(w for _, w in buy) / len(buy):.0f}% · harga rata2 "
+                    f"{100 * sum(a for a, _ in buy) / len(buy):.0f}%",
+                    f"  simulasi $1/posisi: {pnl:+.2f}$"]
+    else:
+        out.append("  belum ada")
+    out += ["", "Siapa lebih tepat? (galat, kecil=baik)", "Saat       bot    Phantom   n"]
+    kinds = [("awal", "awal")] + [(f"u{x}", f"sisa {(WINDOW - x) // 60}:{(WINDOW - x) % 60:02d}") for x in MID_UPDATES]
+    for kind, label in kinds:
+        z = [(r[6], (r[4] + 1 - r[5]) / 2, r[7] == "UP") for r in rows
+             if r[0] == kind and r[6] is not None and r[4] and r[5]]
+        if z:
+            eb = sum((p - y) ** 2 for p, _, y in z) / len(z)
+            em = sum((m - y) ** 2 for _, m, y in z) / len(z)
+            out.append(f"{label:<10}{eb:.3f}  {em:.3f}  {len(z):>6}")
+    out += ["</pre>", "<i>Simulasi belum memotong fee/slippage. Tunggu ratusan sinyal sebelum menyimpulkan.</i>"]
+    return "\n".join(out)
 
 
 def market_tag(ask, limit):
@@ -1011,11 +1164,14 @@ def status_text():
 
 def signal_round(window_start):
     signals = compute_all(window_start)
+    quotes_now = {}
+    stop_at = time.time() + 8          # World lambat/membatasi? kirim sinyal tanpa menunggu harga
     for c, s in signals.items():
-        if s and s["direction"] != "SKIP":
+        if s and s["direction"] != "SKIP" and time.time() < stop_at:
             m = world_market(c, window_start)
             if m:
-                s["ask"] = world_quotes(m).get(s["direction"])
+                quotes_now[c] = world_quotes(m)
+                s["ask"] = quotes_now[c].get(s["direction"])
     with lock:
         state["pending"][str(window_start)] = {
             c: dict({k: s.get(k) for k in ("direction", "confidence", "p_up", "max_buy", "ask")}, v=VERSION,
@@ -1032,6 +1188,22 @@ def signal_round(window_start):
         f"{c}={s['direction']}({s['confidence']:.3f})" if s else f"{c}=ERR"
         for c, s in signals.items()))
     broadcast(format_signals(window_start, signals))
+    if WORLD_API_KEY:
+        threading.Thread(target=record_signals, args=(window_start, signals, quotes_now), daemon=True).start()
+
+
+def record_signals(window_start, signals, quotes_now):
+    """Rekam harga Phantom semua koin saat sinyal; sesudah pesan terkirim, jadi tidak menunda sinyal."""
+    for c, s in signals.items():
+        m = world_market(c, window_start) if s else None
+        if not m:
+            continue
+        q = quotes_now.get(c) or world_quotes(m)
+        strong = s["direction"] != "SKIP"
+        record_quote(window_start, c, "awal", m, q, p_up=s["p_up"], conf=s["confidence"],
+                     side=s["direction"] if strong else s.get("lean"),
+                     tier="utama" if strong else ("pantau" if is_watch(s) else "lewati"),
+                     lim=s.get("max_buy") if strong else None)
 
 
 def mid_snapshot(coin, window_start, now_ms, spot, btc, perp, market=None):
@@ -1096,7 +1268,7 @@ def mid_snapshot(coin, window_start, now_ms, spot, btc, perp, market=None):
             "src": src, "left": left}
 
 
-def mid_update(window_start):
+def mid_update(window_start, off_plan=0):
     now_ms = int(time.time() * 1000)
     with lock:
         pend = state["pending"].get(str(window_start), {})
@@ -1134,6 +1306,8 @@ def mid_update(window_start):
         if coin in pend:
             mark = " ✅" if pend[coin]["direction"] == side else " ⚠️"
         lim = entry_limit(p)
+        record_quote(window_start, coin, f"u{off_plan}", market, quotes, price=price, ptb=ptb, p_up=p_up,
+                     conf=p, side=side, lim=lim)
         block = [
             f"<b>{coin}</b> {fmt_price(price)} ({fmt_change(price / ptb - 1)}){mark}",
             f"{ICON[side]} {SIDE[side]} {fmt_pct(p)} · masuk <b>≤{fmt_pct(lim)}</b>"
@@ -1191,6 +1365,9 @@ def evaluate_round(window_start):
             outcomes[coin] = (o, c, "UP" if c >= o else "DOWN")
         except Exception as e:
             log(f"Evaluasi {coin} gagal: {e}")
+    if WORLD_API_KEY and outcomes:
+        db_run(lambda con: con.executemany("UPDATE official SET binance=? WHERE window=? AND coin=?",
+                                           [(v[2], window_start, c) for c, v in outcomes.items()]))
     results, watch = [], []
     for coin, sig in pending.items():
         if coin in outcomes:
@@ -1294,7 +1471,8 @@ HELP = (
     "atau jual di Phantom saat persentasenya naik ke target (📈).\n\n"
     "<b>Perintah</b>\n"
     "/now — bacaan sekarang\n"
-    "/stats — akurasi\n"
+    "/stats — akurasi (dinilai dari Binance)\n"
+    "/resmi — akurasi menurut hasil resmi Phantom\n"
     "/stop — berhenti · /start — langganan\n\n"
     "<i>Bukan saran keuangan. Gerak 5 menit sangat acak.</i>"
 )
@@ -1303,6 +1481,7 @@ HELP = (
 BOT_COMMANDS = [
     ("now", "🔎 Bacaan pasar sekarang"),
     ("stats", "📊 Akurasi sinyal & update"),
+    ("resmi", "🏛 Akurasi menurut hasil resmi Phantom"),
     ("status", "🩺 Kondisi bot & koneksi data"),
     ("help", "❓ Arti simbol & cara pakai"),
     ("start", "✅ Mulai terima sinyal"),
@@ -1342,6 +1521,8 @@ def handle(chat_id, text):
         send(chat_id, format_signals(nb, compute_all(nb), title="🔎 BACAAN SEKARANG"))
     elif cmd == "/stats":
         send(chat_id, stats_text())
+    elif cmd == "/resmi":
+        send(chat_id, official_text() if WORLD_API_KEY else "Butuh WORLD_API_KEY di .env")
     elif cmd == "/status":
         send(chat_id, status_text())
     else:
@@ -1399,8 +1580,10 @@ def schedule_loop():
             log(f"Putaran sinyal gagal: {e}")
         for off in MID_UPDATES:
             if 0 < off < WINDOW:
-                later(ws + off, mid_update, ws)
+                later(ws + off, mid_update, ws, off)
         later(ws + WINDOW + 8, evaluate_round, ws)
+        if WORLD_API_KEY:
+            later(ws + WINDOW + 100, settle_official)
 
 
 def announce_update():
