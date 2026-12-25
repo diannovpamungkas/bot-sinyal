@@ -21,6 +21,7 @@ Jalankan:  python3 backtest.py              (30 hari, aman untuk server 512 MB)
 import json
 import math
 import os
+import random
 import sys
 import time
 from array import array
@@ -103,6 +104,22 @@ def contiguous(d, i, back, fwd):
 BACK = 63
 
 
+def price_at_send(d, i, ws, coin):
+    """
+    Perkiraan harga saat sinyal dikirim (LEAD_SECONDS sebelum jendela). Candle 1 menit hanya punya
+    harga awal & akhir menit, jadi titik di antaranya diambil acak secara wajar (jembatan Brown).
+    Tanpa ini model "melihat" harga saat jendela buka, yang belum ada ketika sinyal dikirim.
+    Mengembalikan (harga saat kirim, rata-rata menit itu = perkiraan Price to Beat).
+    """
+    o, c = d["o"][i - 1], d["c"][i - 1]
+    x = min(1.0, max(0.0, 1 - bot.LEAD_SECONDS / 60))
+    vol = bot.stdev_logret(list(d["c"][i - 31:i]))
+    # koin cenderung bergerak bersama: sebagian gerak acaknya sama untuk semua koin
+    z = math.sqrt(0.6) * random.Random(ws).gauss(0, 1) + math.sqrt(0.4) * random.Random(f"{ws}{coin}").gauss(0, 1)
+    now = (o + (c - o) * x) * math.exp(vol * math.sqrt(x * (1 - x)) * z)
+    return now, x * (o + now) / 2 + (1 - x) * (now + c) / 2
+
+
 def build_samples(coin, d, btc, perp):
     """Contoh sinyal awal (satu per jendela) + contoh update tengah jendela (menit 1–4)."""
     feats_seen = set()
@@ -124,20 +141,28 @@ def build_samples(coin, d, btc, perp):
             if k is not None and not contiguous(perp, k, BACK, 4):
                 k = None
 
+        send_price, send_ptb = price_at_send(d, i, ws, coin)
+
         def feats_at(m):
             # m = menit sejak awal jendela (0 = saat sinyal awal)
             e = i + m
             closes = list(c[e - BACK:e])
             btc_closes = list(btc["c"][j + m - BACK:j + m]) if j is not None else None
+            if m == 0:
+                closes[-1] = send_price
+                if btc_closes:
+                    btc_closes[-1] = price_at_send(btc, j, ws, "BTC")[0]
             p = None
             if k is not None:
                 q = k + m
                 p = (list(perp["c"][q - BACK:q]), list(perp["v"][q - BACK:q - 1]),
                      list(perp["tb"][q - BACK:q - 1]))
+                if m == 0:              # futures bergerak hampir sama dengan spot
+                    p[0][-1] *= send_price / c[i - 1]
             return bot.compute_features(closes, list(v[e - BACK:e - 1]), list(tb[e - BACK:e - 1]),
                                         ws, btc_closes, p)
 
-        # Saat sinyal: candle selesai s/d (ws-120 dtk); harga sekarang ≈ close candle ws-60
+        # Saat sinyal: candle selesai s/d (ws-60 dtk) + harga LEAD_SECONDS sebelum jendela
         f, vol = feats_at(0)
         feats_seen.update(f)
         if bot.TWAP_SEC > 0:
@@ -148,8 +173,9 @@ def build_samples(coin, d, btc, perp):
         else:
             ptb, final = o[i], c[i + 4]
         up = 1 if final >= ptb else 0
-        f["_shock"] = bot.shock_ratio(list(c[i - BACK:i]))
-        rows.append((ws, f, vol, up))
+        up_sig = (1 if final >= send_ptb else 0) if bot.TWAP_SEC > 0 else up
+        f["_shock"] = bot.shock_ratio(list(c[i - BACK:i - 1]) + [send_price])
+        rows.append((ws, f, vol, up_sig))
         for m in (1, 2, 3, 4):
             fm, vm = feats_at(m)
             fm["dist_z"] = bot.dist_z(c[i + m - 1], ptb, vm, 300 - 60 * m)

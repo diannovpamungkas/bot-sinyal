@@ -132,7 +132,7 @@ FUNDING_SKIP = os.environ.get("FUNDING_SKIP", "1") == "1"
 CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"     # koreksi peluang dari hasil nyata
 WORLD_API_KEY = os.environ.get("WORLD_API_KEY", "").strip()
 WORLD_API = os.environ.get("WORLD_API", "https://api.world.xyz").rstrip("/")
-VERSION = "v7.6"
+VERSION = "v7.7"
 
 COINS = {c: c + "USDT" for c in
          os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE,ZEC").replace(" ", "").upper().split(",") if c}
@@ -150,6 +150,8 @@ VALUE_OFF = int(env_float("VALUE_OFF", "180"))
 VALUE_EDGE = env_float("VALUE_EDGE", "0.04")            # selisih minimum peluang − harga Phantom
 VALUE_W_BOT, VALUE_W_MKT = 0.25, 0.80
 VALUE_DELAY = env_float("VALUE_DELAY", "8")             # cek ulang harga N detik setelah pesan terkirim
+# Riset diam-diam: direkam di detik ini tanpa mengirim pesan (sisa 1:00 dan 0:30), hasilnya di /resmi
+SILENT_OFFS = [int(x) for x in os.environ.get("SILENT_OFFS", "240,270").replace(" ", "").split(",") if x]
 MAIN_ENTRY = os.environ.get("MAIN_ENTRY", "0") == "1"   # 1 = tampilkan lagi anjuran masuk di sinyal awal
 SHOW_UNDERDOG = os.environ.get("SHOW_UNDERDOG", "0") == "1"
 WORLD_GAP = env_float("WORLD_GAP", "0.35")              # jeda minimum antar permintaan ke World (detik)
@@ -789,24 +791,32 @@ def official_text():
                     f"  simulasi $1/posisi: {pnl:+.2f}$"]
     else:
         out.append("  belum ada")
-    out += ["", f"💎 Sinyal nilai (sisa {(WINDOW - VALUE_OFF) // 60}:{(WINDOW - VALUE_OFF) % 60:02d}):"]
-    for kind, label in (("nilai", "saat terdeteksi"), ("nilai2", f"±{VALUE_DELAY:.0f} dtk setelah pesan")):
-        if kind == "nilai":     # dihitung dari semua update yang terekam, termasuk sebelum v7.6
-            hit = [(value_pick(r[6], {"UP": r[4], "DOWN": r[5]}), r[7]) for r in rows
-                   if r[0] == f"u{VALUE_OFF}" and r[6] is not None]
-            z = [(h[2], h[0] == res, h[3]) for h, res in hit if h]
-        else:
-            z = [((r[4] if r[1] == "UP" else r[5]), r[1] == r[7], r[3]) for r in rows if r[0] == kind]
-        ok = [(a, w) for a, w, lim in z if a and lim and a <= lim + 1e-9]
-        out.append(f"  {label}:")
-        if ok:
-            pnl = sum(1 / a - 1 if w else -1 for a, w in ok)
-            out += [f"   bisa dibeli {len(ok)}/{len(z)} · menang {100 * sum(w for _, w in ok) / len(ok):.0f}%",
-                    f"   harga rata2 {100 * sum(a for a, _ in ok) / len(ok):.0f}% · $1/posisi {pnl:+.2f}$"]
-        else:
-            out.append(f"   belum ada yang bisa dibeli ({len(z)} sinyal)")
+    left_of = lambda off: f"{(WINDOW - off) // 60}:{(WINDOW - off) % 60:02d}"
+
+    def value_lines(off, kind2, label2):
+        hit = [(value_pick(r[6], {"UP": r[4], "DOWN": r[5]}), r[7]) for r in rows
+               if r[0] == f"u{off}" and r[6] is not None]
+        first = [(h[2], h[0] == res, h[3]) for h, res in hit if h]
+        again = [((r[4] if r[1] == "UP" else r[5]), r[1] == r[7], r[3]) for r in rows if r[0] == kind2]
+        res_ = []
+        for z, label in ((first, "saat terdeteksi"), (again, label2)):
+            ok = [(a, w) for a, w, lim in z if a and lim and a <= lim + 1e-9]
+            res_.append(f"  {label}:")
+            if ok:
+                pnl = sum(1 / a - 1 if w else -1 for a, w in ok)
+                res_ += [f"   bisa dibeli {len(ok)}/{len(z)} · menang {100 * sum(w for _, w in ok) / len(ok):.0f}%",
+                         f"   harga rata2 {100 * sum(a for a, _ in ok) / len(ok):.0f}% · $1/posisi {pnl:+.2f}$"]
+            else:
+                res_.append(f"   belum ada yang bisa dibeli ({len(z)} sinyal)")
+        return res_
+
+    out += ["", f"💎 Sinyal nilai (sisa {left_of(VALUE_OFF)}):"]
+    out += value_lines(VALUE_OFF, "nilai2", f"±{VALUE_DELAY:.0f} dtk setelah pesan")
+    for off in SILENT_OFFS:
+        out += ["", f"🔬 Riset, tanpa pesan (sisa {left_of(off)}):"]
+        out += value_lines(off, f"cek{off}", f"±{min(VALUE_DELAY, 5):.0f} dtk kemudian")
     out += ["", "Siapa lebih tepat? (galat, kecil=baik)", "Saat       bot    Phantom   n"]
-    kinds = [("awal", "awal")] + [(f"u{x}", f"sisa {(WINDOW - x) // 60}:{(WINDOW - x) % 60:02d}") for x in MID_UPDATES]
+    kinds = [("awal", "awal")] + [(f"u{x}", f"sisa {(WINDOW - x) // 60}:{(WINDOW - x) % 60:02d}") for x in MID_UPDATES + SILENT_OFFS]
     for kind, label in kinds:
         z = [(r[6], (r[4] + 1 - r[5]) / 2, r[7] == "UP") for r in rows
              if r[0] == kind and r[6] is not None and r[4] and r[5]]
@@ -839,10 +849,44 @@ def value_pick(p_up, quotes):
     return side, p, ask, p - VALUE_EDGE
 
 
-def recheck_value(window_start, picks):
+def silent_record(window_start, off):
+    """Rekam bacaan bot & harga Phantom tanpa mengirim pesan; harga dicek lagi beberapa detik kemudian."""
+    picks = []
+    for coin, sym in COINS.items():
+        if time.time() > window_start + WINDOW - 10:
+            break                       # terlalu dekat penutupan
+        market = world_market(coin, window_start)
+        if not market:
+            continue
+        try:
+            spot = fetch_klines(sym, limit=HISTORY)
+            btc = spot if coin == "BTC" else fetch_klines(COINS["BTC"], limit=HISTORY)
+            perp = None
+            if PERP_OK["ok"]:
+                try:
+                    perp = fetch_perp_klines(sym, limit=HISTORY)
+                except Exception:
+                    perp = None
+            snap = mid_snapshot(coin, window_start, int(time.time() * 1000), spot, btc, perp)
+        except Exception as e:
+            log(f"rekam {coin}: {e}")
+            continue
+        q = world_quotes(market)
+        record_quote(window_start, coin, f"u{off}", market, q, price=snap["price"], ptb=snap["ptb"],
+                     p_up=snap["p_up"], tier="diam")
+        pick = value_pick(snap["p_up"], q)
+        if pick:
+            picks.append((coin, market, snap["p_up"], pick))
+    if picks:
+        later(time.time() + min(VALUE_DELAY, 5), recheck_value, window_start, picks, f"cek{off}")
+
+
+def recheck_value(window_start, picks, kind="nilai2"):
     """Harga yang masih bisa dibeli beberapa detik setelah pesan 💎 terkirim (ukuran yang jujur)."""
+    if time.time() > window_start + WINDOW - 2:
+        return
     for coin, market, p_up, (side, p, _, lim) in picks:
-        record_quote(window_start, coin, "nilai2", market, world_quotes(market), p_up=p_up,
+        record_quote(window_start, coin, kind, market, world_quotes(market), p_up=p_up,
                      conf=p, side=side, tier="nilai", lim=lim)
 
 
@@ -1651,6 +1695,10 @@ def schedule_loop():
         for off in MID_UPDATES:
             if 0 < off < WINDOW:
                 later(ws + off, mid_update, ws, off)
+        if WORLD_API_KEY:
+            for off in SILENT_OFFS:
+                if 0 < off < WINDOW - 15:
+                    later(ws + off, silent_record, ws, off)
         later(ws + WINDOW + 8, evaluate_round, ws)
         if WORLD_API_KEY:
             later(ws + WINDOW + 100, settle_official)
