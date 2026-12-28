@@ -132,7 +132,7 @@ FUNDING_SKIP = os.environ.get("FUNDING_SKIP", "1") == "1"
 CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"     # koreksi peluang dari hasil nyata
 WORLD_API_KEY = os.environ.get("WORLD_API_KEY", "").strip()
 WORLD_API = os.environ.get("WORLD_API", "https://api.world.xyz").rstrip("/")
-VERSION = "v7.7"
+VERSION = "v7.8"
 
 COINS = {c: c + "USDT" for c in
          os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE,ZEC").replace(" ", "").upper().split(",") if c}
@@ -152,6 +152,9 @@ VALUE_W_BOT, VALUE_W_MKT = 0.25, 0.80
 VALUE_DELAY = env_float("VALUE_DELAY", "8")             # cek ulang harga N detik setelah pesan terkirim
 # Riset diam-diam: direkam di detik ini tanpa mengirim pesan (sisa 1:00 dan 0:30), hasilnya di /resmi
 SILENT_OFFS = [int(x) for x in os.environ.get("SILENT_OFFS", "240,270").replace(" ", "").split(",") if x]
+# Uji jeda sinyal utama: harga dicek lagi N detik setelah pembacaan pertama (±5 dtk sesudah jendela buka).
+# Diam-diam, hasilnya di /resmi. Kosongkan di .env (MAIN_DELAYS=) untuk mematikan.
+MAIN_DELAYS = sorted({int(x) for x in os.environ.get("MAIN_DELAYS", "5,10,20").replace(" ", "").split(",") if x})
 MAIN_ENTRY = os.environ.get("MAIN_ENTRY", "0") == "1"   # 1 = tampilkan lagi anjuran masuk di sinyal awal
 SHOW_UNDERDOG = os.environ.get("SHOW_UNDERDOG", "0") == "1"
 WORLD_GAP = env_float("WORLD_GAP", "0.35")              # jeda minimum antar permintaan ke World (detik)
@@ -791,6 +794,7 @@ def official_text():
                     f"  simulasi $1/posisi: {pnl:+.2f}$"]
     else:
         out.append("  belum ada")
+    out += delay_lines()
     left_of = lambda off: f"{(WINDOW - off) // 60}:{(WINDOW - off) % 60:02d}"
 
     def value_lines(off, kind2, label2):
@@ -826,6 +830,40 @@ def official_text():
             out.append(f"{label:<10}{eb:.3f}  {em:.3f}  {len(z):>6}")
     out += ["</pre>", "<i>Simulasi belum memotong fee/slippage. Tunggu ratusan sinyal sebelum menyimpulkan.</i>"]
     return "\n".join(out)
+
+
+def delay_lines():
+    """Uji jeda sinyal utama: sinyal yang sama dinilai pada harga pertama dan beberapa detik sesudahnya."""
+    if not MAIN_DELAYS:
+        return []
+    out = ["", "⏱ Uji jeda sinyal utama (≤ batas):"]
+    kinds = ["awal"] + [f"masuk{d}" for d in MAIN_DELAYS]
+    rows = db_run(lambda con: con.execute(
+        "SELECT q.window, q.coin, q.kind, q.ts, q.side, q.lim, q.up_ask, q.down_ask, q.up_bid, q.down_bid, o.outcome "
+        "FROM quotes q JOIN official o USING(window, coin) WHERE o.outcome IS NOT NULL AND q.tier = 'utama' "
+        "AND q.kind IN (" + ",".join("?" * len(kinds)) + ")", kinds).fetchall()) or []
+    group = {}
+    for w, coin, kind, ts, side, lim, up, down, ub, db_, res in rows:
+        if kind == "awal" and all(x is None for x in (up, down, ub, db_)):
+            continue                    # harga pertama gagal dibaca
+        group.setdefault((w, coin), {})[kind] = (ts - w, up if side == "UP" else down, lim, side == res)
+    # Hanya sinyal yang lengkap di semua titik waktu, supaya tiap baris membandingkan sinyal yang sama.
+    full = [g for g in group.values() if all(k in g for k in kinds)]
+    if not full:
+        return out + ["  belum ada data"]
+    for k in kinds:
+        z = [g[k] for g in full]
+        ok = [(a, won) for _, a, lim, won in z if a and lim and a <= lim + 1e-9]
+        out.append(f"  {sum(x[0] for x in z) / len(z):.0f} dtk setelah jendela buka:")
+        if not ok:
+            out.append(f"   bisa dibeli 0/{len(z)}")
+            continue
+        win, avg = sum(won for _, won in ok) / len(ok), sum(a for a, _ in ok) / len(ok)
+        pnl = sum(1 / a - 1 if won else -1 for a, won in ok)
+        out += [f"   bisa dibeli {len(ok)}/{len(z)} · menang {100 * win:.0f}%",
+                f"   harga rata2 {100 * avg:.0f}% · $1/posisi {pnl:+.2f}$",
+                f"   untung/kontrak {100 * (win - avg):+.1f}¢ (sebelum biaya)"]
+    return out
 
 
 def mix_up(p_up, quotes):
@@ -1300,6 +1338,18 @@ def record_signals(window_start, signals):
                      side=s["direction"] if strong else s.get("lean"),
                      tier="utama" if strong else ("pantau" if is_watch(s) else "lewati"),
                      lim=s.get("max_buy") if strong else None)
+        if strong:
+            for d in MAIN_DELAYS:
+                later(time.time() + d, recheck_main, window_start, c, m, s, d)
+
+
+def recheck_main(window_start, coin, market, s, delay):
+    """Uji jeda: harga sinyal utama `delay` detik setelah pembacaan pertama. Tidak mengirim pesan."""
+    q = world_quotes(market)
+    if "UP_BID" not in q or time.time() > window_start + WINDOW - 10:
+        return                          # API gagal dibaca: jangan dihitung sebagai "tidak bisa dibeli"
+    record_quote(window_start, coin, f"masuk{delay}", market, q, p_up=s["p_up"], conf=s["confidence"],
+                 side=s["direction"], tier="utama", lim=s.get("max_buy"))
 
 
 def mid_snapshot(coin, window_start, now_ms, spot, btc, perp, market=None):
