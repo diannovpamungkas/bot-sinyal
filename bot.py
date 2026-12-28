@@ -61,6 +61,7 @@ import re
 import math
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -132,7 +133,7 @@ FUNDING_SKIP = os.environ.get("FUNDING_SKIP", "1") == "1"
 CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"     # koreksi peluang dari hasil nyata
 WORLD_API_KEY = os.environ.get("WORLD_API_KEY", "").strip()
 WORLD_API = os.environ.get("WORLD_API", "https://api.world.xyz").rstrip("/")
-VERSION = "v7.8"
+VERSION = "v7.9"
 
 COINS = {c: c + "USDT" for c in
          os.environ.get("COINS", "BTC,ETH,SOL,XRP,HYPE,ZEC").replace(" ", "").upper().split(",") if c}
@@ -144,6 +145,11 @@ WIB = timezone(timedelta(hours=7))
 STATE_FILE = os.path.join(BASE_DIR, "state.json")
 WEIGHTS_FILE = os.path.join(BASE_DIR, "weights.json")
 DATA_DB = os.path.join(BASE_DIR, "data.db")             # rekaman harga Phantom & hasil resmi World
+# 🧪 Model bayangan (bayangan.py): menebak diam-diam di samping model utama, dibandingkan di /resmi.
+SHADOW = os.environ.get("SHADOW", "1") == "1"
+SHADOW_FILE = os.path.join(BASE_DIR, "weights_bayangan.json")
+SHADOW_MIN = env_float("SHADOW_MIN", "0.60")            # keyakinan minimum untuk dihitung sebagai sinyal
+SHADOW_NEED = int(env_float("SHADOW_NEED", "1000"))     # jumlah jendela sebelum boleh disimpulkan
 # 💎 Sinyal nilai: peluang gabungan bot + harga Phantom, hanya di update sisa 2:00.
 # Bobot dilatih dari pesan 18–21 Des 2026, diuji di 22–25 Des 2026.
 VALUE_OFF = int(env_float("VALUE_OFF", "180"))
@@ -170,6 +176,7 @@ HISTORY = 100   # candle 1 menit yang diambil saat sinyal
 FEATURES = ["mom1", "mom3", "mom10", "mom30", "mom60", "ema_gap", "rsi", "vol_ratio",
             "taker3", "taker10", "range_pos", "hour_sin", "hour_cos", "btc_mom2",
             "perp_taker3", "perp_taker10", "perp_basis"]
+GAP_FEATURES = ["twap_gap", "btc_twap_gap"]             # hanya untuk model bayangan
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +453,35 @@ def dist_z(price, ptb, vol_1m, seconds_left, known_avg=None):
 MID_FEATURES = ["dist_z", "mom1", "mom3", "taker3", "perp_taker3", "perp_taker10", "perp_basis", "btc_mom2"]
 
 
+def second_stats(rows, boundary):
+    """
+    Dari candle 1 detik: (harga saat sinyal dikirim, rata-rata menit batas yang sudah terbentuk saat itu,
+    harga batas = rata-rata TWAP_SEC detik sebelum `boundary`). None bila datanya kurang.
+    Dua angka pertama hanya memakai detik yang sudah selesai saat sinyal dikirim.
+    """
+    span = TWAP_SEC or 60
+    send_at = boundary - LEAD_SECONDS
+    sec = [(k[0] // 1000, k[4]) for k in rows if boundary - span <= k[0] // 1000 < boundary]
+    part = [c for t, c in sec if t < send_at]
+    if len(sec) < 0.9 * span or len(part) < 0.8 * (span - LEAD_SECONDS) or not part:
+        return None
+    return part[-1], sum(part) / len(part), sum(c for _, c in sec) / len(sec)
+
+
+def gap_features(vol, sec, btc_sec=None, btc_vol=None):
+    """Harga saat sinyal dibanding bagian harga batas yang sudah terbentuk, dalam satuan gejolak 1 menit."""
+    f = {"twap_gap": clip(math.log(sec[0] / sec[1]) / vol, -4, 4)}
+    if btc_sec and btc_vol:
+        f["btc_twap_gap"] = clip(math.log(btc_sec[0] / btc_sec[1]) / btc_vol, -4, 4)
+    return f
+
+
+def shadow_predict(model, f):
+    a, b = model.get("scale") or (1.0, 0.0)
+    p = clip(predict(model, f), 1e-6, 1 - 1e-6)
+    return 1 / (1 + math.exp(-clip(a * math.log(p / (1 - p)) + b, -30, 30)))
+
+
 def prob_up_from_distance(price, ptb, vol_1m, seconds_left, known_avg=None):
     """Peluang harga akhir (TWAP) >= Price to Beat, dari jarak saat ini & sisa waktu."""
     if seconds_left <= 0:
@@ -694,6 +730,8 @@ def db():
     con.execute("""CREATE TABLE IF NOT EXISTS official(
         window INTEGER, coin TEXT, ticker TEXT, open REAL, close REAL, outcome TEXT, raw_result TEXT,
         status TEXT, binance TEXT, tries INTEGER DEFAULT 0, PRIMARY KEY(window, coin))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS bayangan(
+        window INTEGER, coin TEXT, p_up REAL, skip INTEGER, model TEXT, PRIMARY KEY(window, coin))""")
     return con
 
 
@@ -794,7 +832,7 @@ def official_text():
                     f"  simulasi $1/posisi: {pnl:+.2f}$"]
     else:
         out.append("  belum ada")
-    out += delay_lines()
+    out += delay_lines() + shadow_lines()
     left_of = lambda off: f"{(WINDOW - off) // 60}:{(WINDOW - off) % 60:02d}"
 
     def value_lines(off, kind2, label2):
@@ -864,6 +902,54 @@ def delay_lines():
                 f"   harga rata2 {100 * avg:.0f}% · $1/posisi {pnl:+.2f}$",
                 f"   untung/kontrak {100 * (win - avg):+.1f}¢ (sebelum biaya)"]
     return out
+
+
+def shadow_lines():
+    """🧪 Model bayangan vs model lama di market yang sama, dinilai dengan hasil resmi."""
+    if not SHADOW:
+        return []
+    out = ["", "🧪 Model bayangan (tanpa pesan):"]
+    if not shadow_models():
+        return out + ["  model sedang dilatih"]
+    rows = db_run(lambda con: con.execute(
+        "SELECT q.window, q.p_up, q.side, q.tier, q.lim, q.up_ask, q.down_ask, b.p_up, b.skip, o.outcome "
+        "FROM bayangan b JOIN quotes q ON q.window = b.window AND q.coin = b.coin AND q.kind = 'awal' "
+        "JOIN official o ON o.window = b.window AND o.coin = b.coin "
+        "WHERE o.outcome IS NOT NULL AND q.p_up IS NOT NULL AND q.up_ask > 0 AND q.down_ask > 0").fetchall()) or []
+    if not rows:
+        return out + ["  belum ada data"]
+    err, diff, old, new = [0.0, 0.0, 0.0], {}, [], []
+    for w, po, side, tier, lim, up, down, pn, skip, res in rows:
+        y = res == "UP"
+        e = [(p - y) ** 2 for p in (po, pn, (up + 1 - down) / 2)]
+        err = [a + b for a, b in zip(err, e)]
+        diff.setdefault(w, []).append(e[0] - e[1])
+        if tier == "utama":
+            old.append((up if side == "UP" else down, lim, side == res))
+        conf = max(pn, 1 - pn)
+        if conf >= SHADOW_MIN and not skip:
+            new.append((up if pn >= 0.5 else down, entry_limit(conf), (pn >= 0.5) == y))
+    n = len(rows)
+    out += [f"  market sama: {n} ({len(diff)} jendela)",
+            f"  galat: lama {err[0] / n:.3f} · bayangan {err[1] / n:.3f} · Phantom {err[2] / n:.3f}"]
+    for name, z in (("lama", old), ("bayangan", new)):
+        if not z:
+            out.append(f"  {name}: belum ada sinyal")
+            continue
+        out.append(f"  {name}: benar {100 * sum(x[2] for x in z) / len(z):.0f}% (n={len(z)})")
+        ok = [(a, won) for a, lim, won in z if lim and a <= lim + 1e-9]
+        if ok:
+            pnl = sum(1 / a - 1 if won else -1 for a, won in ok)
+            each = sum(won - a for a, won in ok) / len(ok)
+            out.append(f"   ≤ batas: {len(ok)} posisi · {pnl:+.2f}$ · {100 * each:+.1f}¢/kontrak")
+    # Koin dalam satu jendela bergerak bersama, jadi ketidakpastian dihitung per jendela.
+    d = [sum(x) / len(x) for x in diff.values()]
+    if len(d) < SHADOW_NEED:
+        return out + [f"  → belum cukup data ({len(d)}/{SHADOW_NEED} jendela)"]
+    m = sum(d) / len(d)
+    se = math.sqrt(sum((x - m) ** 2 for x in d) / (len(d) - 1) / len(d))
+    word = "belum jelas bedanya" if abs(m) < 2.5 * se else "bayangan lebih tepat" if m > 0 else "model lama lebih tepat"
+    return out + [f"  → {word}"]
 
 
 def mix_up(p_up, quotes):
@@ -1003,6 +1089,9 @@ def make_signal(coin, candles, btc_candles, window_start, now_ms=None, ob_imb=No
         "shown": round(shown, 4), "max_buy": round(entry_limit(shown), 2), "price": closes[-1],
         "vol": vol, "reason": reason, "ob": None if ob_imb is None else round(ob_imb, 3),
         "features": {k: round(v, 3) for k, v in f.items()},
+        "raw": f, "btc_vol": stdev_logret(btc_closes[-31:]) if btc_closes else None,
+        "risky": bool((SHOCK_RATIO and shock_ratio(closes) > SHOCK_RATIO)
+                      or (FUNDING_SKIP and near_funding(window_start))),
     }
 
 
@@ -1288,6 +1377,7 @@ def status_text():
         "Ambang minimum sinyal utama: " + " · ".join(
             f"{c} {fmt_pct(COIN_FLOORS.get(c, MIN_CONF_FLOOR))}" for c in COINS),
         f"Pantau mulai: {fmt_pct(PANTAU_MIN)}",
+        f"Model bayangan: {(_shadow['id'] if shadow_models() else 'belum ada / sedang dilatih') if SHADOW else 'mati'}",
         f"Kalibrasi live: {'aktif' if CALIBRATE else 'mati'} ({n_hist} sinyal, {n_mid} update tercatat)",
     ]
     return "\n".join(lines)
@@ -1324,6 +1414,8 @@ def signal_round(window_start):
     broadcast(format_signals(window_start, signals))
     if WORLD_API_KEY:
         later(window_start + 5, record_signals, window_start, signals)
+        if SHADOW and shadow_models():
+            later(window_start + 25, shadow_round, window_start, signals)
 
 
 def record_signals(window_start, signals):
@@ -1341,6 +1433,62 @@ def record_signals(window_start, signals):
         if strong:
             for d in MAIN_DELAYS:
                 later(time.time() + d, recheck_main, window_start, c, m, s, d)
+
+
+_shadow = {"mtime": None, "models": {}, "id": "", "proc": None, "tried": 0.0}
+
+
+def shadow_models():
+    """Model bayangan; dimuat ulang sendiri bila berkasnya berubah."""
+    try:
+        mtime = os.path.getmtime(SHADOW_FILE)
+        if mtime != _shadow["mtime"]:
+            with open(SHADOW_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            ok = data.get("lead") == LEAD_SECONDS      # dilatih untuk waktu kirim yang sama
+            _shadow.update(mtime=mtime, models=data["models"] if ok else {}, id=data.get("trained_at", "?"))
+    except FileNotFoundError:
+        _shadow.update(mtime=None, models={})
+    except Exception as e:
+        log(f"Model bayangan tidak terbaca: {e}")
+    return _shadow["models"]
+
+
+def shadow_round(window_start, signals):
+    """Tebakan model bayangan, dihitung belakangan tetapi hanya dari data sampai saat sinyal dikirim."""
+    models, sec = shadow_models(), {}
+    for c in signals:
+        try:
+            sec[c] = second_stats(fetch_1s(COINS[c], (window_start - (TWAP_SEC or 60)) * 1000, TWAP_SEC or 60),
+                                  window_start)
+        except Exception as e:
+            log(f"bayangan {c}: {e}")
+    rows = []
+    for c, s in signals.items():
+        if not s or c not in models or not sec.get(c) or (c != "BTC" and not sec.get("BTC")):
+            continue
+        f = dict(s["raw"], **gap_features(s["vol"], sec[c][:2], sec["BTC"][:2] if c != "BTC" else None, s["btc_vol"]))
+        rows.append((window_start, c, shadow_predict(models[c], f), int(s["risky"]), _shadow["id"]))
+    if rows:
+        db_run(lambda con: con.executemany("INSERT OR REPLACE INTO bayangan VALUES(?,?,?,?,?)", rows))
+
+
+def shadow_train_if_due():
+    """Latih model bayangan di proses terpisah berprioritas rendah: pertama kali, lalu tiap 7 hari."""
+    script = os.path.join(BASE_DIR, "bayangan.py")
+    proc, now = _shadow["proc"], time.time()
+    if proc is not None and proc.poll() is None:
+        return
+    fresh = os.path.exists(SHADOW_FILE) and now - os.path.getmtime(SHADOW_FILE) < 7 * 86400
+    if fresh or now - _shadow["tried"] < 3 * 3600 or not os.path.exists(script):
+        return
+    if subprocess.run(["pgrep", "-f", "backtest.py"], stdout=subprocess.DEVNULL).returncode == 0:
+        return                          # tunggu pelatihan model utama selesai
+    _shadow["tried"] = now
+    with open(os.path.join(BASE_DIR, "bayangan.log"), "w") as out:
+        _shadow["proc"] = subprocess.Popen(["nice", "-n", "19", sys.executable, script], cwd=BASE_DIR,
+                                           stdout=out, stderr=subprocess.STDOUT)
+    log("Pelatihan model bayangan dimulai (lihat bayangan.log).")
 
 
 def recheck_main(window_start, coin, market, s, delay):
@@ -1752,6 +1900,11 @@ def schedule_loop():
         later(ws + WINDOW + 8, evaluate_round, ws)
         if WORLD_API_KEY:
             later(ws + WINDOW + 100, settle_official)
+            if SHADOW:
+                try:
+                    shadow_train_if_due()
+                except Exception as e:
+                    log(f"Pelatihan bayangan gagal dimulai: {e}")
 
 
 def announce_update():

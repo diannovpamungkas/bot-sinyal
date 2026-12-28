@@ -17,19 +17,24 @@ fi
 REPO="diannovpamungkas/bot-sinyal"
 API="https://api.github.com/repos/$REPO"
 MODE="${1:-full}"
+FILES="bot.py backtest.py bayangan.py update.sh"
 
 SHA=$(curl -fsSL "$API/commits/main" | python3 -c "import sys,json;print(json.load(sys.stdin)['sha'])")
 if [ "$MODE" = "--auto" ] && [ "$SHA" = "$(cat .last_sha 2>/dev/null)" ]; then
-  exit 0
+  # Versi sama: berhenti, kecuali ada berkas yang belum pernah terunduh
+  MISSING=0
+  for f in $FILES; do [ -f "$f" ] || MISSING=1; done
+  [ "$MISSING" = "0" ] && exit 0
 fi
 
 OLD_BT=$(sha256sum backtest.py 2>/dev/null | cut -d' ' -f1)
-for f in bot.py backtest.py update.sh; do
+for f in $FILES; do
   curl -fsSL -H "Accept: application/vnd.github.raw" "$API/contents/$f?ref=$SHA" -o "$f.new"
 done
 python3 -m py_compile bot.py.new
 python3 -m py_compile backtest.py.new
-for f in bot.py backtest.py update.sh; do mv "$f.new" "$f"; done
+python3 -m py_compile bayangan.py.new
+for f in $FILES; do mv "$f.new" "$f"; done
 chmod +x update.sh
 echo "$(date '+%F %T') ✅ Versi ${SHA:0:7} dari GitHub dipasang."
 
